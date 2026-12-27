@@ -1,0 +1,42 @@
+{
+  "id": "./",
+  "name": "Chronos Studio \u2014 Calendar, Shifts, Tasks & Film Roadmap",
+  "short_name": "Chronos",
+  "description": "Obsidian personal productivity suite combining Calendar, Work Shifts, TickTick-style Eisenhower Matrix & Time-Blocking, Projects, Habits, Focus Ambient Audio, and your 18-Month Linked Short Film Roadmap.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0b0e13",
+  "theme_color": "#0b0e13",
+  "categories": [
+    "productivity",
+    "lifestyle",
+    "utilities"
+  ],
+  "icons": [
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-192-maskable.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "./icons/icon-512-maskable.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
