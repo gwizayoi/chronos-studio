@@ -205,7 +205,7 @@ window.CHRONOS_DATA = (function () {
         },
         {
           id: 'proj_f4',
-          name: '4. The Loops (Finale)',
+          name: '4. The Loops',
           color: '#f59e0b',
           status: 'planned',
           startDate: '2027-11-01',

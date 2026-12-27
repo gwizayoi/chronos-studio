@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
   <title>Chronos Studio — Calendar, Shifts, Tasks &amp; 18-Month Film Roadmap</title>
   <meta name="description" content="Obsidian dark-mode calendar, work shift scheduler, TickTick-inspired Eisenhower matrix &amp; time-blocker, project hub, ambient focus timer, habits, and 18-Month Linked Short Film Roadmap.">
   <meta name="theme-color" content="#0b0e13" id="metaThemeColor">
@@ -105,11 +106,15 @@
     <nav id="mobileNav" class="mobile-nav" aria-label="Mobile Navigation"></nav>
   </div>
 
-  <div id="moreSheetOverlay" class="sheet-overlay hidden">
+  <div id="moreSheetOverlay" class="sheet-overlay hidden" role="dialog" aria-modal="true" aria-label="All Workspaces and Tools">
     <div class="bottom-sheet">
       <div class="sheet-handle"></div>
       <div class="sheet-title">All Workspaces &amp; Tools</div>
       <div id="moreSheetGrid" class="more-grid"></div>
+      <div class="sidebar-section" style="margin-bottom:12px">
+        <div class="sidebar-section-title" style="padding-left:2px">Calendar Layers</div>
+        <div id="moreSheetLayers" class="layers-list" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px"></div>
+      </div>
       <div class="sheet-actions">
         <button class="btn btn-sm btn-secondary" id="btnSheetPlanDay">Plan Your Day</button>
         <button class="btn btn-sm btn-secondary" id="btnSheetSmartPlan">Smart Plan</button>
@@ -118,7 +123,7 @@
     </div>
   </div>
 
-  <div id="modalOverlay" class="modal-overlay hidden" role="dialog" aria-modal="true">
+  <div id="modalOverlay" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
     <div class="modal-card" id="modalCard">
       <div class="modal-header">
         <h3 id="modalTitle">Modal</h3>
@@ -129,7 +134,7 @@
     </div>
   </div>
 
-  <div id="cmdOverlay" class="modal-overlay hidden" role="dialog" aria-modal="true">
+  <div id="cmdOverlay" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-label="Command Palette">
     <div class="cmd-modal">
       <div class="cmd-input-row">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>

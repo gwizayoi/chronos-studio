@@ -26,7 +26,11 @@
     lastAiUndo: null,
     activeAlert: null,
     snoozedUntil: {},
-    triggeredAlerts: {}
+    triggeredAlerts: {},
+    cmdIndex: 0,
+    cmdMatches: [],
+    alertChimeInterval: null,
+    lastFocusedEl: null
   };
 
   const focusTimer = {
@@ -142,28 +146,41 @@
     }
   };
 
+  function mergeWithDefaults(parsed) {
+    const def = createDefaultState();
+    const p = parsed && typeof parsed === 'object' ? parsed : {};
+    return {
+      ...def,
+      ...p,
+      settings: { ...def.settings, ...(p.settings || {}) },
+      calendars: Array.isArray(p.calendars) && p.calendars.length ? p.calendars : def.calendars,
+      shiftTemplates: Array.isArray(p.shiftTemplates) && p.shiftTemplates.length ? p.shiftTemplates : def.shiftTemplates,
+      shifts: p.shifts && typeof p.shifts === 'object' ? p.shifts : def.shifts,
+      projects: Array.isArray(p.projects) && p.projects.length ? p.projects : def.projects,
+      habits: Array.isArray(p.habits) ? p.habits : def.habits,
+      notes: Array.isArray(p.notes) ? p.notes : def.notes,
+      countdowns: Array.isArray(p.countdowns) ? p.countdowns : def.countdowns,
+      focusLogs: Array.isArray(p.focusLogs) ? p.focusLogs : def.focusLogs,
+      roadmap: {
+        ...def.roadmap,
+        ...(p.roadmap || {}),
+        statusCard: { ...def.roadmap.statusCard, ...((p.roadmap && p.roadmap.statusCard) || {}) },
+        rhythm: {
+          ...def.roadmap.rhythm,
+          ...((p.roadmap && p.roadmap.rhythm) || {}),
+          drafts: { ...def.roadmap.rhythm.drafts, ...((p.roadmap && p.roadmap.rhythm && p.roadmap.rhythm.drafts) || {}) },
+          rules: { ...def.roadmap.rhythm.rules, ...((p.roadmap && p.roadmap.rhythm && p.roadmap.rhythm.rules) || {}) }
+        }
+      }
+    };
+  }
+
   function loadState() {
     const def = createDefaultState();
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
       if (!raw) return def;
-      const parsed = JSON.parse(raw);
-      return {
-        ...def,
-        ...parsed,
-        settings: { ...def.settings, ...(parsed.settings || {}) },
-        roadmap: {
-          ...def.roadmap,
-          ...(parsed.roadmap || {}),
-          statusCard: { ...def.roadmap.statusCard, ...((parsed.roadmap && parsed.roadmap.statusCard) || {}) },
-          rhythm: {
-            ...def.roadmap.rhythm,
-            ...((parsed.roadmap && parsed.roadmap.rhythm) || {}),
-            drafts: { ...def.roadmap.rhythm.drafts, ...((parsed.roadmap && parsed.roadmap.rhythm && parsed.roadmap.rhythm.drafts) || {}) },
-            rules: { ...def.roadmap.rhythm.rules, ...((parsed.roadmap && parsed.roadmap.rhythm && parsed.roadmap.rhythm.rules) || {}) }
-          }
-        }
-      };
+      return mergeWithDefaults(JSON.parse(raw));
     } catch (err) {
       return def;
     }
@@ -211,21 +228,75 @@
     return parseISO(iso).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
   }
 
-  function getSecondaryTzLabel(hour24) {
+  function getTzParts(tz, dateObj) {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz,
+      year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit',
+      hourCycle: 'h23'
+    }).formatToParts(dateObj);
+    const map = {};
+    parts.forEach((p) => { if (p.type !== 'literal') map[p.type] = Number(p.value); });
+    return map;
+  }
+
+  function getTzOffsetMinutes(tz, dateObj) {
+    const p = getTzParts(tz, dateObj);
+    const asUTC = Date.UTC(p.year, p.month - 1, p.day, p.hour % 24, p.minute, p.second);
+    return Math.round((asUTC - dateObj.getTime()) / 60000);
+  }
+
+  function getNowInPrimaryTz() {
+    const now = new Date();
     try {
-      const now = new Date();
-      const d = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hour24, 0, 0);
-      return new Intl.DateTimeFormat('en-GB', {
-        hour: '2-digit', minute: '2-digit',
-        hour12: state.settings.timeFormat === '12h',
-        timeZone: state.settings.secondaryTz || 'America/New_York'
-      }).format(d);
+      const tz = state.settings.primaryTz || 'Europe/London';
+      const p = getTzParts(tz, now);
+      const hr = p.hour % 24;
+      const dateISO = `${p.year}-${String(p.month).padStart(2, '0')}-${String(p.day).padStart(2, '0')}`;
+      return { dateISO, minutes: hr * 60 + p.minute };
+    } catch (e) {
+      return { dateISO: formatDateISO(now), minutes: now.getHours() * 60 + now.getMinutes() };
+    }
+  }
+
+  function getSecondaryTzLabel(hour24, anchorISO) {
+    try {
+      const refISO = anchorISO || todayStr();
+      const [y, m, d] = refISO.split('-').map(Number);
+      const tz1 = state.settings.primaryTz || 'Europe/London';
+      const tz2 = state.settings.secondaryTz || 'America/New_York';
+      const utcGuess = new Date(Date.UTC(y, m - 1, d, hour24, 0, 0));
+      const off1 = getTzOffsetMinutes(tz1, utcGuess);
+      const exactUTC = new Date(utcGuess.getTime() - off1 * 60000);
+      const p2 = getTzParts(tz2, exactUTC);
+      const h2 = p2.hour % 24, min2 = p2.minute;
+      if (state.settings.timeFormat === '24h') {
+        return `${String(h2).padStart(2, '0')}:${String(min2).padStart(2, '0')}`;
+      }
+      const suf = h2 >= 12 ? 'p' : 'a';
+      const h12 = h2 % 12 || 12;
+      return min2 ? `${h12}:${String(min2).padStart(2, '0')}${suf}` : `${h12}${suf}`;
     } catch (e) { return ''; }
   }
 
   function getShiftForDate(iso) {
     const tplId = state.shifts[iso];
     return tplId ? (state.shiftTemplates.find((t) => t.id === tplId) || null) : null;
+  }
+
+  function getShiftIntervalsForDate(iso) {
+    const intervals = [];
+    const prev = getShiftForDate(addDaysISO(iso, -1));
+    if (prev) {
+      const ps = timeToMin(prev.start), pe = timeToMin(prev.end);
+      if (pe <= ps && pe > 0) intervals.push({ shift: prev, startMin: 0, endMin: pe, isSpillover: true });
+    }
+    const sh = getShiftForDate(iso);
+    if (sh) {
+      const s = timeToMin(sh.start), e = timeToMin(sh.end);
+      intervals.push({ shift: sh, startMin: s, endMin: e <= s ? 1440 : e, isSpillover: false });
+    }
+    return intervals;
   }
 
   function shiftDurationHours(tpl) {
@@ -235,30 +306,32 @@
   }
 
   function checkShiftConflict(iso, startTime, endTime) {
-    const sh = getShiftForDate(iso);
-    if (!sh || !startTime) return null;
+    if (!startTime) return null;
+    const intervals = getShiftIntervalsForDate(iso);
+    if (!intervals.length) return null;
     const evS = timeToMin(startTime);
-    const evE = endTime ? timeToMin(endTime) : evS + 60;
-    const shS = timeToMin(sh.start);
-    const shE = timeToMin(sh.end);
-    if (shE <= shS) return (evS < 1440 && evE > shS) ? sh : null;
-    return (evS < shE && evE > shS) ? sh : null;
+    let evE = endTime ? timeToMin(endTime) : evS + 60;
+    if (evE <= evS) evE = 1440;
+    const hit = intervals.find((iv) => evS < iv.endMin && evE > iv.startMin);
+    return hit ? hit.shift : null;
   }
 
   function findFreeSlot(iso, durationMin) {
     const dur = durationMin || 60;
     const items = getCalendarItemsForDate(iso).filter((it) => it.startTime && !it.allDay);
-    const sh = getShiftForDate(iso);
-    const busy = items.map((it) => [timeToMin(it.startTime), timeToMin(it.endTime || minToTime(timeToMin(it.startTime) + 60))]);
-    if (sh) {
-      const s = timeToMin(sh.start), e = timeToMin(sh.end);
-      busy.push(e <= s ? [s, 1440] : [s, e]);
-    }
-    for (let t = 7 * 60 + 30; t + dur <= 22 * 60 + 30; t += 30) {
+    const busy = items.map((it) => {
+      const s = timeToMin(it.startTime);
+      let e = it.endTime ? timeToMin(it.endTime) : s + 60;
+      if (e <= s) e = 1440;
+      return [s, e];
+    });
+    getShiftIntervalsForDate(iso).forEach((iv) => busy.push([iv.startMin, iv.endMin]));
+    for (let t = 6 * 60; t + dur <= 23 * 60; t += 30) {
       const end = t + dur;
-      if (!busy.some(([bs, be]) => t < be && end > bs)) return { startTime: minToTime(t), endTime: minToTime(end) };
+      if (!busy.some(([bs, be]) => t < be && end > bs)) return { startTime: minToTime(t), endTime: minToTime(end), foundFree: true, conflict: false };
     }
-    return { startTime: '19:00', endTime: minToTime(19 * 60 + dur) };
+    const fallbackStart = '19:00', fallbackEnd = minToTime(19 * 60 + dur);
+    return { startTime: fallbackStart, endTime: fallbackEnd, foundFree: false, conflict: !!checkShiftConflict(iso, fallbackStart, fallbackEnd) };
   }
 
   function isCalendarVisible(calId) { const c = state.calendars.find((x) => x.id === calId); return c ? c.visible : true; }
@@ -291,21 +364,20 @@
         });
       }
     });
-    if (isCalendarVisible('cal_film') || isCalendarVisible('cal_personal')) {
-      state.tasks.forEach((t) => {
-        if (t.scheduledDate === iso && t.status !== 'wont-do') {
-          const st = t.scheduledStart || '18:00';
-          const endT = minToTime(timeToMin(st) + (t.durationMin || 45));
-          const proj = state.projects.find((p) => p.id === t.projectId);
-          items.push({
-            kind: 'task', id: t.id, title: `${t.status === 'done' ? '✓ ' : ''}${t.title}`,
-            date: iso, startTime: st, endTime: endT,
-            color: proj ? proj.color : '#6366f1',
-            conflict: !!checkShiftConflict(iso, st, endT), raw: t
-          });
-        }
+    state.tasks.forEach((t) => {
+      if (t.scheduledDate !== iso || t.status === 'wont-do') return;
+      const layerId = t.projectId === 'proj_life' ? 'cal_personal' : 'cal_film';
+      if (!isCalendarVisible(layerId)) return;
+      const st = t.scheduledStart || '18:00';
+      const endT = minToTime(timeToMin(st) + (t.durationMin || 45));
+      const proj = state.projects.find((p) => p.id === t.projectId);
+      items.push({
+        kind: 'task', id: t.id, title: `${t.status === 'done' ? '✓ ' : ''}${t.title}`,
+        date: iso, startTime: st, endTime: endT,
+        color: proj ? proj.color : '#6366f1',
+        conflict: !!checkShiftConflict(iso, st, endT), raw: t
       });
-    }
+    });
     if (isCalendarVisible('cal_gates')) {
       state.roadmap.phases.forEach((ph) => {
         if (slideDate(ph.gate.baseDate) === iso) {
@@ -319,8 +391,10 @@
       });
     }
     state.projects.forEach((p) => {
+      const layerId = p.id === 'proj_life' ? 'cal_personal' : 'cal_film';
+      if (!isCalendarVisible(layerId)) return;
       (p.milestones || []).forEach((ms) => {
-        if (ms.date === iso && !ms.id.startsWith('ms_g')) {
+        if (!ms.id.startsWith('ms_g') && ms.date === iso) {
           items.push({ kind: 'milestone', id: ms.id, title: `◆ ${ms.title} (${p.name})`, date: iso, allDay: true, color: p.color, raw: ms });
         }
       });
@@ -380,9 +454,10 @@
 
     const mnav = document.getElementById('mobileNav');
     const primaryMobile = ['calendar', 'tasks', 'shifts', 'roadmap'];
+    const mobileLabels = { calendar: 'Calendar', tasks: 'Tasks', shifts: 'Shifts', roadmap: 'Roadmap' };
     mnav.innerHTML = primaryMobile.map((id) => {
       const it = NAV_ITEMS.find((x) => x.id === id);
-      return `<button class="mnav-btn ${ui.view === id ? 'active' : ''}" data-view="${id}">${it.icon}<span>${it.label.split(' ')[0]}</span></button>`;
+      return `<button class="mnav-btn ${ui.view === id ? 'active' : ''}" data-view="${id}">${it.icon}<span>${mobileLabels[id]}</span></button>`;
     }).join('') + `<button class="mnav-btn ${!primaryMobile.includes(ui.view) ? 'active' : ''}" id="btnMobileMore"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg><span>More</span></button>`;
     mnav.querySelectorAll('[data-view]').forEach((b) => { b.onclick = () => setView(b.dataset.view); });
     const moreBtn = document.getElementById('btnMobileMore');
@@ -429,6 +504,28 @@
       : anchor.toLocaleDateString('en-GB', { month: 'long', year: 'numeric' });
     const showArrange = state.settings.showArrangeSidebar && (ui.calSub === 'week' || ui.calSub === 'day' || ui.calSub === 'month');
 
+    let dayCmdHTML = '';
+    if (ui.calSub === 'day') {
+      const sh = isCalendarVisible('cal_shifts') ? getShiftForDate(ui.calAnchor) : null;
+      const spillover = isCalendarVisible('cal_shifts') ? getShiftIntervalsForDate(ui.calAnchor).find((iv) => iv.isSpillover) : null;
+      const dayItems = getCalendarItemsForDate(ui.calAnchor);
+      const gatesFreeze = dayItems.filter((it) => it.kind === 'gate' || it.kind === 'freeze');
+      const confCount = dayItems.filter((it) => it.conflict).length;
+      dayCmdHTML = `<div class="day-cmd-bar">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          ${sh ? `<span class="shift-chip" style="background:${sh.color}">${esc(sh.code)}</span><strong style="font-size:12.5px">${esc(sh.name)} (${sh.start}–${sh.end})</strong>` : `<span class="badge badge-green">Day Off — Open for Making</span>`}
+          ${spillover ? `<span class="badge badge-purple">Overnight tail until ${minToTime(spillover.endMin)}</span>` : ''}
+          <span class="badge">${dayItems.length} item${dayItems.length === 1 ? '' : 's'}</span>
+          ${confCount ? `<span class="badge badge-p1">⚠ ${confCount} conflict${confCount === 1 ? '' : 's'}</span>` : ''}
+          ${gatesFreeze.map((g) => `<span class="badge ${g.kind === 'gate' ? 'badge-amber' : 'badge-purple'}">${esc(g.title)}</span>`).join('')}
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button class="btn btn-xs btn-secondary" id="dayCmdPlan">Plan Day</button>
+          <button class="btn btn-xs btn-primary" id="dayCmdSmart">Smart Plan</button>
+        </div>
+      </div>`;
+    }
+
     main.innerHTML = `
       <div class="view-header">
         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
@@ -437,11 +534,12 @@
           <button class="btn btn-xs btn-ghost" id="calJump2027">Jan 2027</button>
         </div>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-          <div class="segmented">${['month', 'week', 'day', 'agenda'].map((m) => `<button class="seg-btn ${ui.calSub === m ? 'active' : ''}" data-csub="${m}">${m[0].toUpperCase() + m.slice(1)}</button>`).join('')}</div>
+          <div class="segmented">${[['month', 'Month'], ['week', 'Week'], ['day', 'Day Command'], ['agenda', 'Agenda']].map(([m, lbl]) => `<button class="seg-btn ${ui.calSub === m ? 'active' : ''}" data-csub="${m}">${lbl}</button>`).join('')}</div>
           <button class="btn btn-xs ${state.settings.showArrangeSidebar ? 'btn-primary' : 'btn-ghost'}" id="btnToggleArrange">Arrange Tasks</button>
           ${(ui.calSub === 'week' || ui.calSub === 'day') ? `<button class="btn btn-xs ${state.settings.showSecondaryTz ? 'btn-secondary' : 'btn-ghost'}" id="btnToggleTz">2nd TZ</button>` : ''}
         </div>
       </div>
+      ${dayCmdHTML}
       <div class="cal-layout ${showArrange ? 'with-arrange' : ''}"><div id="calCanvas"></div>${showArrange ? renderArrangeSidebarHTML() : ''}</div>`;
 
     document.getElementById('calPrev').onclick = () => shiftCalAnchor(-1);
@@ -452,6 +550,10 @@
     document.getElementById('btnToggleArrange').onclick = () => { state.settings.showArrangeSidebar = !state.settings.showArrangeSidebar; saveState(); renderAll(); };
     const tzBtn = document.getElementById('btnToggleTz');
     if (tzBtn) tzBtn.onclick = () => { state.settings.showSecondaryTz = !state.settings.showSecondaryTz; saveState(); renderAll(); };
+    const dcp = document.getElementById('dayCmdPlan');
+    if (dcp) dcp.onclick = openDailyReviewModal;
+    const dcs = document.getElementById('dayCmdSmart');
+    if (dcs) dcs.onclick = runSmartPlan;
 
     const canvas = document.getElementById('calCanvas');
     if (ui.calSub === 'month') renderMonthGrid(canvas);
@@ -497,12 +599,51 @@
         e.stopPropagation();
         const t = state.tasks.find((x) => x.id === btn.dataset.autoslot);
         if (!t) return;
-        const targetDate = ui.calSub === 'day' ? ui.calAnchor : todayStr();
+        const today = todayStr();
+        let targetDate = ui.calAnchor;
+        if (ui.calSub === 'month' && ui.calAnchor.slice(0, 7) === today.slice(0, 7)) targetDate = today;
+        else if (ui.calSub === 'week' && getWeekStartISO(ui.calAnchor, state.settings.weekStart) === getWeekStartISO(today, state.settings.weekStart)) targetDate = today;
         const slot = findFreeSlot(targetDate, t.durationMin || 45);
         t.scheduledDate = targetDate; t.scheduledStart = slot.startTime;
-        saveState(); toast(`Scheduled "${t.title}" on ${targetDate} at ${formatTime(slot.startTime)}`); renderAll();
+        saveState();
+        toast(slot.conflict ? `Scheduled "${t.title}" on ${targetDate} at ${formatTime(slot.startTime)} (⚠ overlaps shift)` : `Scheduled "${t.title}" on ${targetDate} at ${formatTime(slot.startTime)}`, slot.conflict ? 'warn' : 'ok');
+        renderAll();
       };
     });
+  }
+
+  function handleCalendarMoveDrop(payloadStr, targetISO, targetTime) {
+    try {
+      const payload = JSON.parse(payloadStr);
+      if (!payload || !payload.id) return false;
+      if (payload.kind === 'event') {
+        const ev = state.events.find((x) => x.id === payload.id);
+        if (!ev) return false;
+        let dur = timeToMin(ev.endTime) - timeToMin(ev.startTime);
+        if (dur <= 0) dur += 1440;
+        const startT = targetTime || ev.startTime || '18:00';
+        const endT = minToTime(timeToMin(startT) + (dur || 60));
+        ev.date = targetISO; ev.startTime = startT; ev.endTime = endT;
+        const conf = checkShiftConflict(targetISO, startT, endT);
+        saveState();
+        toast(conf ? `Moved "${ev.title}" to ${targetISO} ${formatTime(startT)} (⚠ overlaps ${conf.name})` : `Moved "${ev.title}" to ${targetISO} ${formatTime(startT)}`, conf ? 'warn' : 'ok');
+        renderAll();
+        return true;
+      }
+      if (payload.kind === 'task') {
+        const t = state.tasks.find((x) => x.id === payload.id);
+        if (!t) return false;
+        const startT = targetTime || findFreeSlot(targetISO, t.durationMin || 45).startTime;
+        const endT = minToTime(timeToMin(startT) + (t.durationMin || 45));
+        t.scheduledDate = targetISO; t.scheduledStart = startT;
+        const conf = checkShiftConflict(targetISO, startT, endT);
+        saveState();
+        toast(conf ? `Moved "${t.title}" to ${targetISO} ${formatTime(startT)} (⚠ overlaps ${conf.name})` : `Moved "${t.title}" to ${targetISO} ${formatTime(startT)}`, conf ? 'warn' : 'ok');
+        renderAll();
+        return true;
+      }
+    } catch (e) {}
+    return false;
   }
 
   function renderMonthGrid(canvas) {
@@ -521,12 +662,19 @@
       const items = getCalendarItemsForDate(iso);
       cellsHTML += `<div class="month-cell ${isOther ? 'other-month' : ''} ${isToday ? 'today' : ''}" data-cal-day="${iso}">
         <div class="month-cell-top"><span class="day-num">${d.getDate()}</span>${sh ? `<span class="shift-chip" style="background:${sh.color}" title="${esc(sh.name)} ${sh.start}-${sh.end}">${esc(sh.code)}</span>` : ''}</div>
-        ${items.slice(0, 3).map((it) => `<div class="cal-pill ${it.kind === 'gate' ? 'gate' : it.kind === 'freeze' ? 'freeze' : ''} ${it.conflict ? 'conflict' : ''}" style="border-left-color:${it.color}" data-item-kind="${it.kind}" data-item-id="${it.id}" data-item-date="${iso}">${it.startTime && !it.allDay ? `<span class="tabular" style="opacity:0.75;margin-right:3px">${formatTime(it.startTime)}</span>` : ''}${esc(it.title)}</div>`).join('')}
+        ${items.slice(0, 3).map((it) => `<div class="cal-pill ${it.kind === 'gate' ? 'gate' : it.kind === 'freeze' ? 'freeze' : ''} ${it.conflict ? 'conflict' : ''}" style="border-left-color:${it.color}" ${(it.kind === 'event' || it.kind === 'task') ? 'draggable="true"' : ''} data-item-kind="${it.kind}" data-item-id="${it.id}" data-item-date="${iso}">${it.startTime && !it.allDay ? `<span class="tabular" style="opacity:0.75;margin-right:3px">${formatTime(it.startTime)}</span>` : ''}${esc(it.title)}</div>`).join('')}
         ${items.length > 3 ? `<div style="font-size:10px;color:var(--text-muted);padding-left:4px">+${items.length - 3} more</div>` : ''}
       </div>`;
     }
     canvas.innerHTML = `<div class="month-grid-head">${dows.map((w) => `<div class="month-dow">${w}</div>`).join('')}</div><div class="month-grid">${cellsHTML}</div>`;
 
+    canvas.querySelectorAll('.cal-pill[draggable="true"]').forEach((pill) => {
+      pill.addEventListener('dragstart', (e) => {
+        e.stopPropagation();
+        e.dataTransfer.setData('text/chronos-cal-move', JSON.stringify({ kind: pill.dataset.itemKind, id: pill.dataset.itemId }));
+        e.dataTransfer.effectAllowed = 'move';
+      });
+    });
     canvas.querySelectorAll('.month-cell').forEach((cell) => {
       const iso = cell.dataset.calDay;
       cell.onclick = (e) => { if (!e.target.closest('.cal-pill')) { ui.calAnchor = iso; openEventModal(null, iso, '18:00'); } };
@@ -534,19 +682,58 @@
       cell.addEventListener('dragleave', () => cell.classList.remove('drag-over'));
       cell.addEventListener('drop', (e) => {
         e.preventDefault(); cell.classList.remove('drag-over');
+        const moveData = e.dataTransfer.getData('text/chronos-cal-move');
+        if (moveData && handleCalendarMoveDrop(moveData, iso, null)) return;
         const taskId = e.dataTransfer.getData('text/chronos-task');
         const t = state.tasks.find((x) => x.id === taskId);
         if (!t) return;
         const slot = findFreeSlot(iso, t.durationMin || 45);
         t.scheduledDate = iso; t.scheduledStart = slot.startTime;
-        saveState(); toast(`Dropped "${t.title}" onto ${iso} at ${formatTime(slot.startTime)}`); renderAll();
+        saveState(); toast(slot.conflict ? `Dropped "${t.title}" onto ${iso} at ${formatTime(slot.startTime)} (⚠ overlaps shift)` : `Dropped "${t.title}" onto ${iso} at ${formatTime(slot.startTime)}`, slot.conflict ? 'warn' : 'ok'); renderAll();
       });
     });
     bindCalendarItemClicks(canvas);
   }
 
+  function layoutTimedEvents(timedItems) {
+    const sorted = timedItems.map((it) => {
+      const s = timeToMin(it.startTime);
+      let e = it.endTime ? timeToMin(it.endTime) : s + 60;
+      if (e <= s) e = s + 60;
+      return { it, s, e };
+    }).sort((a, b) => a.s - b.s || (b.e - b.s) - (a.e - a.s));
+
+    const clusters = [];
+    let current = [], clusterEnd = -1;
+    sorted.forEach((entry) => {
+      if (!current.length || entry.s < clusterEnd) {
+        current.push(entry);
+        clusterEnd = Math.max(clusterEnd, entry.e);
+      } else {
+        clusters.push(current);
+        current = [entry];
+        clusterEnd = entry.e;
+      }
+    });
+    if (current.length) clusters.push(current);
+
+    const laidOut = [];
+    clusters.forEach((cluster) => {
+      const colEnds = [];
+      cluster.forEach((entry) => {
+        let col = colEnds.findIndex((endT) => endT <= entry.s);
+        if (col === -1) { col = colEnds.length; colEnds.push(entry.e); }
+        else colEnds[col] = entry.e;
+        entry.colIdx = col;
+      });
+      const colCount = Math.max(1, colEnds.length);
+      cluster.forEach((entry) => laidOut.push({ ...entry, colCount }));
+    });
+    return laidOut;
+  }
+
   function renderTimeGrid(canvas, numDays) {
-    const startHour = 6, endHour = 23, hourH = 56, showTz2 = state.settings.showSecondaryTz, today = todayStr();
+    const startHour = 6, endHour = 23, hourH = 56, showTz2 = state.settings.showSecondaryTz, nowInfo = getNowInPrimaryTz(), today = nowInfo.dateISO;
     let startDate = parseISO(ui.calAnchor);
     if (numDays === 7) {
       let diff = startDate.getDay() - state.settings.weekStart; if (diff < 0) diff += 7;
@@ -554,9 +741,9 @@
     }
     const days = [];
     for (let i = 0; i < numDays; i++) { const d = new Date(startDate.getFullYear(), startDate.getMonth(), startDate.getDate() + i); days.push({ date: d, iso: formatDateISO(d) }); }
-    const colTemplate = `${showTz2 ? '56px ' : ''}58px repeat(${numDays}, minmax(${numDays === 1 ? '260px' : '120px'}, 1fr))`;
+    const colTemplate = `${showTz2 ? '64px ' : ''}58px repeat(${numDays}, minmax(${numDays === 1 ? '260px' : '125px'}, 1fr))`;
 
-    const headCols = `${showTz2 ? `<div class="time-col-head dim" style="font-size:10px">${esc((state.settings.secondaryTz || '').split('/').pop().replace('_', ' '))}</div>` : ''}<div class="time-col-head dim" style="font-size:10px">${esc((state.settings.primaryTz || 'Local').split('/').pop())}</div>` +
+    const headCols = `${showTz2 ? `<div class="time-col-head dim" style="font-size:10px">${esc((state.settings.secondaryTz || '').split('/').pop().replace(/_/g, ' '))}</div>` : ''}<div class="time-col-head dim" style="font-size:10px">${esc((state.settings.primaryTz || 'Local').split('/').pop().replace(/_/g, ' '))}</div>` +
       days.map((dy) => {
         const sh = isCalendarVisible('cal_shifts') ? getShiftForDate(dy.iso) : null;
         const allDayItems = getCalendarItemsForDate(dy.iso).filter((it) => it.allDay);
@@ -565,25 +752,25 @@
 
     let tz2Col = '', tz1Col = '';
     for (let h = startHour; h <= endHour; h++) {
-      if (showTz2) tz2Col += `<div class="hour-label">${esc(getSecondaryTzLabel(h))}</div>`;
+      if (showTz2) tz2Col += `<div class="hour-label">${esc(getSecondaryTzLabel(h, ui.calAnchor))}</div>`;
       tz1Col += `<div class="hour-label">${formatTime(`${String(h).padStart(2, '0')}:00`)}</div>`;
     }
 
-    const now = new Date(), nowMin = now.getHours() * 60 + now.getMinutes(), nowTop = ((nowMin - startHour * 60) / 60) * hourH;
+    const nowMin = nowInfo.minutes, nowTop = ((nowMin - startHour * 60) / 60) * hourH;
     const dayColsHTML = days.map((dy) => {
-      const sh = isCalendarVisible('cal_shifts') ? getShiftForDate(dy.iso) : null;
-      let shiftBg = '';
-      if (sh) {
-        const sM = Math.max(startHour * 60, timeToMin(sh.start));
-        let eM = timeToMin(sh.end); if (eM <= timeToMin(sh.start)) eM = (endHour + 1) * 60;
-        eM = Math.min((endHour + 1) * 60, eM);
-        if (eM > sM) shiftBg = `<div class="shift-bg-block" style="top:${((sM - startHour * 60) / 60) * hourH}px;height:${((eM - sM) / 60) * hourH}px;background:${sh.color};color:#fff">WORK SHIFT: ${esc(sh.name)} (${sh.start}-${sh.end})</div>`;
-      }
+      const intervals = isCalendarVisible('cal_shifts') ? getShiftIntervalsForDate(dy.iso) : [];
+      const shiftBg = intervals.map((iv) => {
+        const sM = Math.max(startHour * 60, iv.startMin);
+        const eM = Math.min((endHour + 1) * 60, iv.endMin);
+        if (eM <= sM) return '';
+        const lbl = iv.isSpillover ? `SHIFT TAIL: ${esc(iv.shift.name)} (until ${minToTime(iv.endMin)})` : `WORK SHIFT: ${esc(iv.shift.name)} (${iv.shift.start}-${iv.shift.end})`;
+        return `<div class="shift-bg-block" style="top:${((sM - startHour * 60) / 60) * hourH}px;height:${((eM - sM) / 60) * hourH}px;background:${iv.shift.color};color:#fff">${lbl}</div>`;
+      }).join('');
       const timedItems = getCalendarItemsForDate(dy.iso).filter((it) => !it.allDay && it.startTime);
-      const blocksHTML = timedItems.map((it) => {
-        const sM = timeToMin(it.startTime), eM = it.endTime ? timeToMin(it.endTime) : sM + 60;
+      const blocksHTML = layoutTimedEvents(timedItems).map(({ it, s: sM, e: eM, colIdx, colCount }) => {
         const clampedS = Math.max(startHour * 60, sM), dur = Math.max(30, eM - clampedS);
-        return `<div class="time-event-block ${it.conflict ? 'conflict' : ''}" style="top:${((clampedS - startHour * 60) / 60) * hourH}px;height:${Math.max(26, (dur / 60) * hourH - 2)}px;border-left-color:${it.color}" data-item-kind="${it.kind}" data-item-id="${it.id}" data-item-date="${dy.iso}"><div style="font-weight:700;font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(it.title)}</div><div style="font-size:10px;color:var(--text-secondary)" class="tabular">${formatTime(it.startTime)}–${formatTime(it.endTime)}${it.conflict ? ' · ⚠ Conflict' : ''}</div></div>`;
+        const widthPct = 100 / colCount, leftPct = colIdx * widthPct;
+        return `<div class="time-event-block ${it.conflict ? 'conflict' : ''}" draggable="true" style="top:${((clampedS - startHour * 60) / 60) * hourH}px;height:${Math.max(26, (dur / 60) * hourH - 2)}px;left:calc(${leftPct}% + 3px);width:calc(${widthPct}% - 6px);right:auto;border-left-color:${it.color}" data-item-kind="${it.kind}" data-item-id="${it.id}" data-item-date="${dy.iso}"><div style="font-weight:700;font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(it.title)}</div><div style="font-size:10px;color:var(--text-secondary)" class="tabular">${formatTime(it.startTime)}–${formatTime(it.endTime)}${it.conflict ? ' · ⚠ Conflict' : ''}</div></div>`;
       }).join('');
       let slotsHTML = '';
       for (let h = startHour; h <= endHour; h++) slotsHTML += `<div class="hour-slot" data-slot-date="${dy.iso}" data-slot-time="${String(h).padStart(2, '0')}:00"></div>`;
@@ -593,15 +780,24 @@
 
     canvas.innerHTML = `<div class="time-grid-wrap"><div class="time-grid-header" style="grid-template-columns:${colTemplate}">${headCols}</div><div class="time-grid-body" style="grid-template-columns:${colTemplate}">${showTz2 ? `<div>${tz2Col}</div>` : ''}<div>${tz1Col}</div>${dayColsHTML}</div></div>`;
 
+    canvas.querySelectorAll('.time-event-block[draggable="true"]').forEach((blk) => {
+      blk.addEventListener('dragstart', (e) => {
+        e.stopPropagation();
+        e.dataTransfer.setData('text/chronos-cal-move', JSON.stringify({ kind: blk.dataset.itemKind, id: blk.dataset.itemId }));
+        e.dataTransfer.effectAllowed = 'move';
+      });
+    });
     canvas.querySelectorAll('.hour-slot').forEach((slot) => {
       slot.onclick = () => openEventModal(null, slot.dataset.slotDate, slot.dataset.slotTime);
       slot.addEventListener('dragover', (e) => { e.preventDefault(); slot.classList.add('drag-over'); });
       slot.addEventListener('dragleave', () => slot.classList.remove('drag-over'));
       slot.addEventListener('drop', (e) => {
         e.preventDefault(); slot.classList.remove('drag-over');
+        const iso = slot.dataset.slotDate, tm = slot.dataset.slotTime;
+        const moveData = e.dataTransfer.getData('text/chronos-cal-move');
+        if (moveData && handleCalendarMoveDrop(moveData, iso, tm)) return;
         const t = state.tasks.find((x) => x.id === e.dataTransfer.getData('text/chronos-task'));
         if (!t) return;
-        const iso = slot.dataset.slotDate, tm = slot.dataset.slotTime;
         const conf = checkShiftConflict(iso, tm, minToTime(timeToMin(tm) + (t.durationMin || 45)));
         t.scheduledDate = iso; t.scheduledStart = tm;
         saveState(); toast(conf ? `Scheduled "${t.title}" at ${formatTime(tm)} (⚠ overlaps ${conf.name})` : `Scheduled "${t.title}" on ${iso} at ${formatTime(tm)}`, conf ? 'warn' : 'ok'); renderAll();
@@ -617,7 +813,7 @@
       const sh = isCalendarVisible('cal_shifts') ? getShiftForDate(iso) : null;
       const items = getCalendarItemsForDate(iso);
       if (!sh && !items.length) continue;
-      rows += `<div class="card" style="margin-bottom:10px"><div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px"><strong>${formatReadableDate(iso)} ${iso === todayStr() ? '<span class="badge badge-p3">TODAY</span>' : ''}</strong>${sh ? `<span class="shift-chip" style="background:${sh.color}">${esc(sh.code)} · ${esc(sh.name)} (${sh.start}-${sh.end})</span>` : ''}</div>${items.length === 0 ? `<div class="muted" style="font-size:12px">Shift scheduled — open slots available.</div>` : items.map((it) => `<div style="display:flex;align-items:center;gap:10px;padding:7px 8px;border-radius:7px;background:var(--bg-elevated);margin-bottom:5px;border-left:3px solid ${it.color};cursor:pointer" data-item-kind="${it.kind}" data-item-id="${it.id}" data-item-date="${iso}"><span class="tabular muted" style="width:92px;font-size:12px">${it.allDay ? 'All Day' : `${formatTime(it.startTime)}–${formatTime(it.endTime)}`}</span><span style="flex:1;font-weight:600">${esc(it.title)}</span>${it.conflict ? '<span class="badge badge-p1">Shift Conflict</span>' : ''}</div>`).join('')}</div>`;
+      rows += `<div class="card" style="margin-bottom:10px"><div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;margin-bottom:8px"><strong>${formatReadableDate(iso)} ${iso === todayStr() ? '<span class="badge badge-p3">TODAY</span>' : ''}</strong>${sh ? `<span class="shift-chip" style="background:${sh.color}">${esc(sh.code)} · ${esc(sh.name)} (${sh.start}-${sh.end})</span>` : ''}</div>${items.length === 0 ? `<div class="muted" style="font-size:12px">Shift scheduled — open slots available.</div>` : items.map((it) => `<div style="display:flex;align-items:center;gap:10px;padding:7px 8px;border-radius:7px;background:var(--bg-elevated);margin-bottom:5px;border-left:3px solid ${it.color};cursor:pointer" data-item-kind="${it.kind}" data-item-id="${it.id}" data-item-date="${iso}"><span class="tabular muted" style="width:92px;font-size:12px">${it.allDay ? 'All Day' : `${formatTime(it.startTime)}–${formatTime(it.endTime)}`}</span><span style="flex:1;font-weight:600">${esc(it.title)}</span>${it.conflict ? '<span class="badge badge-p1">Shift Conflict</span>' : ''}</div>`).join('')}</div>`;
     }
     canvas.innerHTML = rows || `<div class="card muted">No events, shifts, or milestones in the next 45 days.</div>`;
     bindCalendarItemClicks(canvas);
@@ -704,7 +900,8 @@
   function renderTaskInspectorHTML(t) {
     const qLabels = { q1: 'Q1: Do First (Urgent & Important)', q2: 'Q2: Schedule (Important)', q3: 'Q3: Batch / Delegate', q4: 'Q4: Eliminate / Cut' };
     return `
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:6px"><span class="badge badge-${t.priority}">${t.priority.toUpperCase()}</span><div style="display:flex;gap:5px"><button class="btn btn-xs btn-primary" id="insFocusBtn">▶ Focus</button><button class="btn btn-xs btn-secondary" id="insBlockBtn">⏱ Time-Block</button><button class="btn btn-xs btn-ghost" id="insWontDoBtn">Won't Do</button><button class="btn btn-xs btn-danger" id="insDelBtn">Del</button></div></div>
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;margin-bottom:10px;gap:6px"><span class="badge badge-${t.priority}">${t.priority.toUpperCase()}</span><div style="display:flex;gap:5px;flex-wrap:wrap"><button class="btn btn-xs btn-primary" id="insFocusBtn">▶ Focus</button><button class="btn btn-xs btn-secondary" id="insBlockBtn">⏱ Time-Block</button><button class="btn btn-xs btn-ghost" id="insWontDoBtn">Won't Do</button><button class="btn btn-xs btn-danger" id="insDelBtn">Del</button></div></div>
+      ${t.scheduledDate ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;margin-bottom:10px;border-radius:8px;background:var(--cyan-soft);border:1px solid rgba(6,182,212,0.3);font-size:12px"><span>⏱ Scheduled: <strong class="tabular">${t.scheduledDate} · ${formatTime(t.scheduledStart)}</strong></span><button class="btn btn-xs btn-ghost" id="insUnblockBtn">&times; Unschedule</button></div>` : ''}
       <div class="field" style="margin-bottom:10px"><label>Task Title</label><input class="input" id="insTitle" value="${esc(t.title)}"></div>
       <div class="form-grid" style="margin-bottom:10px">
         <div class="field"><label>Project</label><select class="select" id="insProj">${state.projects.map((p) => `<option value="${p.id}" ${t.projectId === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></div>
@@ -720,7 +917,13 @@
   }
 
   function bindTaskInspectorEvents(t) {
-    document.getElementById('insTitle').oninput = (e) => { t.title = e.target.value; saveState(); renderNav(); };
+    document.getElementById('insTitle').oninput = (e) => {
+      t.title = e.target.value;
+      const rowTitle = document.querySelector(`.task-row[data-task-id="${t.id}"] .task-row-title`);
+      if (rowTitle) rowTitle.textContent = t.title;
+      saveState();
+      renderNav();
+    };
     document.getElementById('insProj').onchange = (e) => { t.projectId = e.target.value; saveState(); renderAll(); };
     document.getElementById('insStatus').onchange = (e) => { t.status = e.target.value; saveState(); renderAll(); };
     document.getElementById('insPrio').onchange = (e) => { t.priority = e.target.value; saveState(); renderAll(); };
@@ -734,8 +937,10 @@
       const target = t.dueDate && t.dueDate >= todayStr() ? t.dueDate : todayStr();
       const slot = findFreeSlot(target, t.durationMin || 45);
       t.scheduledDate = target; t.scheduledStart = slot.startTime;
-      saveState(); toast(`Time-blocked "${t.title}" on ${target} at ${formatTime(slot.startTime)}`); renderAll();
+      saveState(); toast(slot.conflict ? `Time-blocked "${t.title}" at ${formatTime(slot.startTime)} (⚠ overlaps shift)` : `Time-blocked "${t.title}" on ${target} at ${formatTime(slot.startTime)}`, slot.conflict ? 'warn' : 'ok'); renderAll();
     };
+    const unblockBtn = document.getElementById('insUnblockBtn');
+    if (unblockBtn) unblockBtn.onclick = () => { t.scheduledDate = ''; t.scheduledStart = ''; saveState(); toast('Removed scheduled time-block.'); renderAll(); };
     document.getElementById('insWontDoBtn').onclick = () => { t.status = 'wont-do'; ui.selectedTaskId = null; saveState(); toast(`Moved "${t.title}" to Won't Do.`); renderAll(); };
     document.getElementById('insDelBtn').onclick = () => { state.tasks = state.tasks.filter((x) => x.id !== t.id); ui.selectedTaskId = null; saveState(); renderAll(); };
     document.querySelectorAll('[data-chk-id]').forEach((cb) => { cb.onchange = () => { const it = (t.checklist || []).find((x) => x.id === cb.dataset.chkId); if (it) { it.done = cb.checked; saveState(); renderAll(); } }; });
@@ -745,22 +950,42 @@
 
   function renderEisenhowerMatrix(container, list) {
     const quads = [
-      { id: 'q1', cls: 'quad-q1', title: 'I. Do First', sub: 'Urgent & Important' },
-      { id: 'q2', cls: 'quad-q2', title: 'II. Schedule', sub: 'Not Urgent & Important' },
-      { id: 'q3', cls: 'quad-q3', title: 'III. Batch / Delegate', sub: 'Urgent & Less Important' },
-      { id: 'q4', cls: 'quad-q4', title: 'IV. Eliminate / Cut', sub: 'Not Urgent & Not Important' }
+      { id: 'q1', cls: 'quad-q1', title: 'I. Do First', sub: 'Urgent & Important', short: 'Q1' },
+      { id: 'q2', cls: 'quad-q2', title: 'II. Schedule', sub: 'Not Urgent & Important', short: 'Q2' },
+      { id: 'q3', cls: 'quad-q3', title: 'III. Batch / Delegate', sub: 'Urgent & Less Important', short: 'Q3' },
+      { id: 'q4', cls: 'quad-q4', title: 'IV. Eliminate / Cut', sub: 'Not Urgent & Not Important', short: 'Q4' }
     ];
     container.innerHTML = `<div class="eisenhower-grid">${quads.map((q) => {
       const qTasks = list.filter((t) => (t.quadrant || 'q2') === q.id && t.status !== 'done');
-      return `<div class="quadrant-card ${q.cls}" data-drop-quad="${q.id}"><div class="quad-head"><div><div class="quad-title" style="font-weight:700;font-size:14px">${q.title}</div><div style="font-size:11px;color:var(--text-muted)">${q.sub}</div></div><button class="btn btn-xs btn-ghost" data-add-quad="${q.id}">+ Add</button></div>${qTasks.length === 0 ? `<div class="dim" style="font-size:12px;padding:18px 0;text-align:center">Drop tasks here</div>` : qTasks.map((t) => `<div class="arrange-task-item" draggable="true" data-m-task="${t.id}"><div style="display:flex;align-items:center;gap:8px"><button class="check-circle ${t.priority}" data-m-done="${t.id}"></button><span style="flex:1;font-size:12.5px;font-weight:600">${esc(t.title)}</span><span class="badge badge-${t.priority}">${t.priority.toUpperCase()}</span></div><div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;color:var(--text-muted)"><span>${t.dueDate ? 'Due ' + t.dueDate : 'No due date'}</span><div style="display:flex;gap:4px"><button class="btn btn-xs btn-ghost" data-m-focus="${t.id}">▶</button><button class="btn btn-xs btn-ghost" data-m-wontdo="${t.id}">×</button></div></div></div>`).join('')}</div>`;
+      return `<div class="quadrant-card ${q.cls}" data-drop-quad="${q.id}">
+        <div class="quad-head"><div><div class="quad-title" style="font-weight:700;font-size:14px">${q.title}</div><div style="font-size:11px;color:var(--text-muted)">${q.sub}</div></div><button class="btn btn-xs btn-ghost" data-add-quad="${q.id}">+ Full</button></div>
+        <form data-quad-form="${q.id}" style="display:flex;gap:6px"><input class="input" style="padding:6px 9px;font-size:12.5px" placeholder="Quick add to ${q.title}..."><button class="btn btn-xs btn-secondary" type="submit">Add</button></form>
+        ${qTasks.length === 0 ? `<div class="dim" style="font-size:12px;padding:14px 0;text-align:center">Drop tasks here</div>` : qTasks.map((t) => `<div class="arrange-task-item" draggable="true" data-m-task="${t.id}">
+          <div style="display:flex;align-items:center;gap:8px"><button class="check-circle ${t.priority}" data-m-done="${t.id}" aria-label="Complete task"></button><span style="flex:1;font-size:12.5px;font-weight:600;cursor:pointer" data-m-open="${t.id}">${esc(t.title)}</span><span class="badge badge-${t.priority}">${t.priority.toUpperCase()}</span></div>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:11px;color:var(--text-muted)"><span>${t.dueDate ? 'Due ' + t.dueDate : 'No due date'}</span><div style="display:flex;align-items:center;gap:4px"><select class="select" data-m-move="${t.id}" aria-label="Move quadrant" style="padding:2px 4px;font-size:11px;width:auto">${quads.map((opt) => `<option value="${opt.id}" ${(t.quadrant || 'q2') === opt.id ? 'selected' : ''}>${opt.short}</option>`).join('')}</select><button class="btn btn-xs btn-ghost" data-m-focus="${t.id}" title="Start Focus">▶</button><button class="btn btn-xs btn-ghost" data-m-wontdo="${t.id}" title="Won't Do">×</button></div></div>
+        </div>`).join('')}
+      </div>`;
     }).join('')}</div>`;
 
+    container.querySelectorAll('[data-quad-form]').forEach((form) => {
+      form.onsubmit = (e) => {
+        e.preventDefault();
+        const inp = form.querySelector('input');
+        const val = inp.value.trim();
+        if (!val) return;
+        const qId = form.dataset.quadForm;
+        state.tasks.unshift({ id: uid('t'), title: val, projectId: ui.tasksFilterProj !== 'all' ? ui.tasksFilterProj : 'proj_f1', priority: qId === 'q1' ? 'p1' : qId === 'q2' ? 'p2' : qId === 'q3' ? 'p3' : 'p4', quadrant: qId, status: 'todo', dueDate: todayStr(), scheduledDate: '', scheduledStart: '', durationMin: 45, tags: [], constantReminder: false, notes: '', checklist: [] });
+        saveState(); renderAll();
+      };
+    });
     container.querySelectorAll('[data-m-task]').forEach((el) => { el.addEventListener('dragstart', (e) => e.dataTransfer.setData('text/matrix-task', el.dataset.mTask)); });
     container.querySelectorAll('[data-drop-quad]').forEach((box) => {
       box.addEventListener('dragover', (e) => { e.preventDefault(); box.classList.add('drag-over'); });
       box.addEventListener('dragleave', () => box.classList.remove('drag-over'));
       box.addEventListener('drop', (e) => { e.preventDefault(); box.classList.remove('drag-over'); const t = state.tasks.find((x) => x.id === e.dataTransfer.getData('text/matrix-task')); if (t) { t.quadrant = box.dataset.dropQuad; saveState(); renderAll(); } });
     });
+    container.querySelectorAll('[data-m-move]').forEach((sel) => { sel.onchange = () => { const t = state.tasks.find((x) => x.id === sel.dataset.mMove); if (t) { t.quadrant = sel.value; saveState(); renderAll(); } }; });
+    container.querySelectorAll('[data-m-open]').forEach((sp) => { sp.onclick = () => { ui.selectedTaskId = sp.dataset.mOpen; ui.tasksSub = 'list'; renderAll(); }; });
     container.querySelectorAll('[data-add-quad]').forEach((b) => { b.onclick = () => openTaskModal(null, b.dataset.addQuad); });
     container.querySelectorAll('[data-m-done]').forEach((b) => { b.onclick = () => { const t = state.tasks.find((x) => x.id === b.dataset.mDone); if (t) { t.status = 'done'; saveState(); renderAll(); } }; });
     container.querySelectorAll('[data-m-wontdo]').forEach((b) => { b.onclick = () => { const t = state.tasks.find((x) => x.id === b.dataset.mWontdo); if (t) { t.status = 'wont-do'; saveState(); renderAll(); } }; });
@@ -768,21 +993,35 @@
   }
 
   // ==================== VIEW 3: WORK SHIFTS HUB ====================
+  function getWeekStartISO(iso, weekStart) {
+    const d = parseISO(iso);
+    let diff = d.getDay() - weekStart;
+    if (diff < 0) diff += 7;
+    return formatDateISO(new Date(d.getFullYear(), d.getMonth(), d.getDate() - diff));
+  }
+
   function computeShiftStatsForMonth(ym) {
     let totalHours = 0, totalPay = 0, shiftDays = 0;
     const weekHours = {}, conflicts = [];
-    Object.entries(state.shifts).forEach(([iso, tplId]) => {
-      if (!iso.startsWith(ym)) return;
-      const tpl = state.shiftTemplates.find((x) => x.id === tplId);
-      if (!tpl) return;
-      shiftDays++;
-      const hrs = shiftDurationHours(tpl);
-      totalHours += hrs; totalPay += hrs * (tpl.rate || 15) * (tpl.mult || 1);
-      const d = parseISO(iso), jan1 = new Date(d.getFullYear(), 0, 1);
-      const wk = Math.ceil(((d - jan1) / 86400000 + jan1.getDay() + 1) / 7);
-      weekHours[wk] = (weekHours[wk] || 0) + hrs;
-      getCalendarItemsForDate(iso).filter((it) => !it.allDay && it.conflict).forEach((it) => conflicts.push({ iso, shift: tpl, item: it }));
-    });
+    const [yr, mo] = ym.split('-').map(Number);
+    const daysInMonth = new Date(yr, mo, 0).getDate();
+    for (let day = 1; day <= daysInMonth; day++) {
+      const iso = `${ym}-${String(day).padStart(2, '0')}`;
+      const tpl = getShiftForDate(iso);
+      if (tpl) {
+        shiftDays++;
+        const hrs = shiftDurationHours(tpl);
+        totalHours += hrs; totalPay += hrs * (tpl.rate || 15) * (tpl.mult || 1);
+        const wkKey = getWeekStartISO(iso, state.settings.weekStart);
+        weekHours[wkKey] = (weekHours[wkKey] || 0) + hrs;
+      }
+      if (getShiftIntervalsForDate(iso).length) {
+        getCalendarItemsForDate(iso).filter((it) => !it.allDay && it.conflict).forEach((it) => {
+          const confShift = checkShiftConflict(iso, it.startTime, it.endTime) || tpl;
+          if (confShift) conflicts.push({ iso, shift: confShift, item: it });
+        });
+      }
+    }
     let overtimeHours = 0;
     const thresh = state.settings.overtimeThreshold || 40;
     Object.values(weekHours).forEach((h) => { if (h > thresh) overtimeHours += (h - thresh); });
@@ -803,7 +1042,7 @@
       const d = new Date(gridStart.getFullYear(), gridStart.getMonth(), gridStart.getDate() + i);
       const iso = formatDateISO(d), other = d.getMonth() !== month, sh = getShiftForDate(iso);
       const hasConf = stats.conflicts.some((c) => c.iso === iso);
-      gridCells += `<div class="painter-cell ${other ? 'other' : ''} ${hasConf ? 'has-conflict' : ''}" data-paint-day="${iso}" style="${sh ? `background:${sh.color}22;border-color:${sh.color}88` : ''}"><div style="display:flex;justify-content:space-between;align-items:center"><span class="tabular" style="font-size:12px;font-weight:700">${d.getDate()}</span>${hasConf ? '<span style="color:var(--red);font-size:11px">⚠</span>' : ''}</div>${sh ? `<div><span class="shift-chip" style="background:${sh.color}">${esc(sh.code)}</span><div class="tabular" style="font-size:10px;color:var(--text-secondary);margin-top:3px">${sh.start}–${sh.end}</div></div>` : `<div style="font-size:10px;color:var(--text-muted)">Off</div>`}</div>`;
+      gridCells += `<div class="painter-cell ${other ? 'other' : ''} ${hasConf ? 'has-conflict' : ''}" data-paint-day="${iso}" data-day-num="${d.getDate()}" data-has-conf="${hasConf ? '1' : '0'}" style="${sh ? `background:${sh.color}22;border-color:${sh.color}88` : ''}"><div style="display:flex;justify-content:space-between;align-items:center"><span class="tabular" style="font-size:12px;font-weight:700">${d.getDate()}</span>${hasConf ? '<span style="color:var(--red);font-size:11px">⚠</span>' : ''}</div>${sh ? `<div><span class="shift-chip" style="background:${sh.color}">${esc(sh.code)}</span><div class="tabular" style="font-size:10px;color:var(--text-secondary);margin-top:3px">${sh.start}–${sh.end}</div></div>` : `<div style="font-size:10px;color:var(--text-muted)">Off</div>`}</div>`;
     }
 
     main.innerHTML = `
@@ -838,10 +1077,33 @@
     document.querySelectorAll('[data-brush]').forEach((b) => { b.onclick = (e) => { if (!e.target.closest('[data-edit-tpl]')) { ui.shiftBrush = b.dataset.brush; renderAll(); } }; });
     document.querySelectorAll('[data-edit-tpl]').forEach((b) => { b.onclick = (e) => { e.stopPropagation(); const tpl = state.shiftTemplates.find((x) => x.id === b.dataset.editTpl); if (tpl) openShiftTemplateModal(tpl); }; });
 
-    const paintDay = (iso) => { if (ui.shiftBrush === 'erase') delete state.shifts[iso]; else state.shifts[iso] = ui.shiftBrush; saveState(); };
-    document.getElementById('shiftPainterGrid').querySelectorAll('[data-paint-day]').forEach((cell) => {
-      cell.addEventListener('pointerdown', (e) => { e.preventDefault(); ui.isPaintingShifts = true; paintDay(cell.dataset.paintDay); renderAll(); });
-      cell.addEventListener('pointerenter', () => { if (ui.isPaintingShifts) { paintDay(cell.dataset.paintDay); renderAll(); } });
+    const paintCellDOM = (cell) => {
+      const iso = cell.dataset.paintDay;
+      if (ui.shiftBrush === 'erase') delete state.shifts[iso];
+      else state.shifts[iso] = ui.shiftBrush;
+      const sh = getShiftForDate(iso);
+      cell.style.background = sh ? `${sh.color}22` : '';
+      cell.style.borderColor = sh ? `${sh.color}88` : '';
+      const confBadge = cell.dataset.hasConf === '1' ? '<span style="color:var(--red);font-size:11px">⚠</span>' : '';
+      cell.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center"><span class="tabular" style="font-size:12px;font-weight:700">${cell.dataset.dayNum}</span>${confBadge}</div>${sh ? `<div><span class="shift-chip" style="background:${sh.color}">${esc(sh.code)}</span><div class="tabular" style="font-size:10px;color:var(--text-secondary);margin-top:3px">${sh.start}–${sh.end}</div></div>` : `<div style="font-size:10px;color:var(--text-muted)">Off</div>`}`;
+    };
+    const gridEl = document.getElementById('shiftPainterGrid');
+    gridEl.addEventListener('pointerdown', (e) => {
+      const cell = e.target.closest('[data-paint-day]');
+      if (!cell) return;
+      e.preventDefault();
+      ui.isPaintingShifts = true;
+      paintCellDOM(cell);
+    });
+    gridEl.addEventListener('pointermove', (e) => {
+      if (!ui.isPaintingShifts) return;
+      const el = document.elementFromPoint(e.clientX, e.clientY);
+      const cell = el && el.closest('[data-paint-day]');
+      if (cell && gridEl.contains(cell)) {
+        const iso = cell.dataset.paintDay;
+        const target = ui.shiftBrush === 'erase' ? undefined : ui.shiftBrush;
+        if (state.shifts[iso] !== target) paintCellDOM(cell);
+      }
     });
 
     document.getElementById('rotPreset').onchange = (e) => { if (e.target.value !== 'custom') document.getElementById('rotCycle').value = e.target.value; };
@@ -858,10 +1120,23 @@
     };
     document.querySelectorAll('[data-fix-conf-id]').forEach((btn) => {
       btn.onclick = () => {
-        const slot = findFreeSlot(btn.dataset.fixConfDate, 60);
-        if (btn.dataset.fixConfKind === 'event') { const ev = state.events.find((x) => x.id === btn.dataset.fixConfId); if (ev) { ev.startTime = slot.startTime; ev.endTime = slot.endTime; } }
-        else if (btn.dataset.fixConfKind === 'task') { const t = state.tasks.find((x) => x.id === btn.dataset.fixConfId); if (t) t.scheduledStart = slot.startTime; }
-        saveState(); toast(`Moved to shift-free slot ${formatTime(slot.startTime)}`); renderAll();
+        const kind = btn.dataset.fixConfKind, id = btn.dataset.fixConfId, iso = btn.dataset.fixConfDate;
+        if (kind === 'event') {
+          const ev = state.events.find((x) => x.id === id);
+          if (!ev) return;
+          let dur = timeToMin(ev.endTime) - timeToMin(ev.startTime);
+          if (dur <= 0) dur += 1440;
+          const slot = findFreeSlot(iso, dur || 60);
+          ev.startTime = slot.startTime; ev.endTime = slot.endTime;
+          saveState(); toast(slot.conflict ? `Moved to ${formatTime(slot.startTime)} (day still tight)` : `Moved to shift-free slot ${formatTime(slot.startTime)}`, slot.conflict ? 'warn' : 'ok');
+        } else if (kind === 'task') {
+          const t = state.tasks.find((x) => x.id === id);
+          if (!t) return;
+          const slot = findFreeSlot(iso, t.durationMin || 45);
+          t.scheduledStart = slot.startTime;
+          saveState(); toast(slot.conflict ? `Moved to ${formatTime(slot.startTime)} (day still tight)` : `Moved to shift-free slot ${formatTime(slot.startTime)}`, slot.conflict ? 'warn' : 'ok');
+        }
+        renderAll();
       };
     });
   }
@@ -900,7 +1175,10 @@
         <div><div style="display:flex;justify-content:space-between;font-size:11.5px;margin-bottom:4px"><span class="muted">Tasks Progress</span><strong class="tabular">${doneCount}/${pTasks.length} (${pct}%)</strong></div><div class="progress-track"><div class="progress-fill" style="width:${pct}%;background:${p.color}"></div></div></div>
         <div>
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px"><span style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--text-muted)">Milestones (◆ Calendar)</span><button class="btn btn-xs btn-ghost" data-add-ms="${p.id}">+ Milestone</button></div>
-          ${(p.milestones || []).length === 0 ? `<div class="dim" style="font-size:11.5px">No custom milestones</div>` : p.milestones.map((m) => `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:4px 0;font-size:12px"><label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" data-ms-proj="${p.id}" data-ms-id="${m.id}" ${m.done ? 'checked' : ''}><span style="${m.done ? 'text-decoration:line-through;color:var(--text-muted)' : ''}">◆ ${esc(m.title)}</span></label><span class="tabular muted" style="font-size:11px">${m.date}</span></div>`).join('')}
+          ${(p.milestones || []).length === 0 ? `<div class="dim" style="font-size:11.5px">No custom milestones</div>` : p.milestones.map((m) => {
+            const msDate = m.id.startsWith('ms_g') ? slideDate(m.date) : m.date;
+            return `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:4px 0;font-size:12px"><label style="display:flex;align-items:center;gap:6px;cursor:pointer;min-width:0;flex:1"><input type="checkbox" data-ms-proj="${p.id}" data-ms-id="${m.id}" ${m.done ? 'checked' : ''}><span class="truncate" style="${m.done ? 'text-decoration:line-through;color:var(--text-muted)' : ''}">◆ ${esc(m.title)}</span></label><div style="display:flex;align-items:center;gap:4px;flex-shrink:0"><span class="tabular muted" style="font-size:11px">${msDate}</span>${!m.id.startsWith('ms_g') ? `<button class="btn btn-xs btn-ghost" style="padding:1px 5px" data-del-ms-proj="${p.id}" data-del-ms-id="${m.id}" aria-label="Delete milestone">&times;</button>` : ''}</div></div>`;
+          }).join('')}
         </div>
         <div style="display:flex;gap:6px;margin-top:auto;padding-top:6px;border-top:1px solid var(--border-subtle)"><button class="btn btn-xs btn-secondary" style="flex:1" data-proj-tasks="${p.id}">View Tasks</button><button class="btn btn-xs btn-primary" data-proj-addtask="${p.id}">+ Task</button></div>
       </div>`;
@@ -909,6 +1187,7 @@
     canvas.querySelectorAll('[data-edit-proj]').forEach((b) => { b.onclick = () => openProjectModal(state.projects.find((x) => x.id === b.dataset.editProj)); });
     canvas.querySelectorAll('[data-add-ms]').forEach((b) => { b.onclick = () => openMilestoneModal(b.dataset.addMs); });
     canvas.querySelectorAll('[data-ms-id]').forEach((cb) => { cb.onchange = () => { const p = state.projects.find((x) => x.id === cb.dataset.msProj); const m = p && p.milestones.find((x) => x.id === cb.dataset.msId); if (m) { m.done = cb.checked; saveState(); renderAll(); } }; });
+    canvas.querySelectorAll('[data-del-ms-id]').forEach((b) => { b.onclick = () => { const p = state.projects.find((x) => x.id === b.dataset.delMsProj); if (p) { p.milestones = (p.milestones || []).filter((x) => x.id !== b.dataset.delMsId); saveState(); renderAll(); } }; });
     canvas.querySelectorAll('[data-proj-tasks]').forEach((b) => { b.onclick = () => { ui.tasksFilterProj = b.dataset.projTasks; ui.view = 'tasks'; ui.tasksSub = 'list'; renderAll(); }; });
     canvas.querySelectorAll('[data-proj-addtask]').forEach((b) => { b.onclick = () => openTaskModal(null, 'q2', b.dataset.projAddtask); });
   }
@@ -921,10 +1200,10 @@
       { id: 'wont-do', title: "Won't Do", color: 'var(--text-muted)' }
     ];
     const tasks = state.tasks.filter((t) => ui.kanbanProjFilter === 'all' || t.projectId === ui.kanbanProjFilter);
-    canvas.innerHTML = `<div style="margin-bottom:12px;display:flex;gap:8px;align-items:center"><select class="select" id="kbProjFilter" style="max-width:240px"><option value="all">All Projects</option>${state.projects.map((p) => `<option value="${p.id}" ${ui.kanbanProjFilter === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select><span class="muted" style="font-size:12px">Drag cards between columns to update status</span></div>
+    canvas.innerHTML = `<div style="margin-bottom:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap"><select class="select" id="kbProjFilter" style="max-width:240px"><option value="all">All Projects</option>${state.projects.map((p) => `<option value="${p.id}" ${ui.kanbanProjFilter === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select><span class="muted" style="font-size:12px">Drag cards or use selector to update status</span></div>
       <div class="kanban-board">${cols.map((col) => {
         const items = tasks.filter((t) => t.status === col.id);
-        return `<div class="kanban-col" data-kb-col="${col.id}"><div style="display:flex;justify-content:space-between;align-items:center;padding-bottom:6px;border-bottom:1px solid var(--border-subtle)"><strong style="color:${col.color};font-size:13px">${col.title}</strong><span class="badge">${items.length}</span></div>${items.map((t) => { const p = state.projects.find((x) => x.id === t.projectId); return `<div class="kanban-card" draggable="true" data-kb-task="${t.id}"><div style="display:flex;justify-content:space-between;align-items:center"><span class="badge badge-${t.priority}">${t.priority.toUpperCase()}</span><span style="font-size:10.5px;color:${p ? p.color : 'var(--text-muted)'}">${p ? esc(p.name.slice(0, 18)) : ''}</span></div><div style="font-size:12.5px;font-weight:600">${esc(t.title)}</div><div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;color:var(--text-muted)"><span>${t.dueDate || 'No date'}</span><button class="btn btn-xs btn-ghost" data-kb-focus="${t.id}">▶ Focus</button></div></div>`; }).join('')}</div>`;
+        return `<div class="kanban-col" data-kb-col="${col.id}"><div style="display:flex;justify-content:space-between;align-items:center;padding-bottom:6px;border-bottom:1px solid var(--border-subtle)"><strong style="color:${col.color};font-size:13px">${col.title}</strong><span class="badge">${items.length}</span></div>${items.map((t) => { const p = state.projects.find((x) => x.id === t.projectId); return `<div class="kanban-card" draggable="true" data-kb-task="${t.id}"><div style="display:flex;justify-content:space-between;align-items:center;gap:4px"><span class="badge badge-${t.priority}">${t.priority.toUpperCase()}</span><span style="font-size:10.5px;color:${p ? p.color : 'var(--text-muted)'}" class="truncate">${p ? esc(p.name.slice(0, 18)) : ''}</span></div><div style="font-size:12.5px;font-weight:600;cursor:pointer" data-kb-open="${t.id}">${esc(t.title)}</div><div style="display:flex;justify-content:space-between;align-items:center;gap:4px;font-size:11px;color:var(--text-muted)"><select class="select" data-kb-move="${t.id}" aria-label="Change status" style="padding:2px 4px;font-size:11px;width:auto">${cols.map((c) => `<option value="${c.id}" ${t.status === c.id ? 'selected' : ''}>${c.title}</option>`).join('')}</select><button class="btn btn-xs btn-ghost" data-kb-focus="${t.id}">▶</button></div></div>`; }).join('')}</div>`;
       }).join('')}</div>`;
 
     document.getElementById('kbProjFilter').onchange = (e) => { ui.kanbanProjFilter = e.target.value; renderAll(); };
@@ -934,16 +1213,27 @@
       col.addEventListener('dragleave', () => col.classList.remove('drag-over'));
       col.addEventListener('drop', (e) => { e.preventDefault(); col.classList.remove('drag-over'); const t = state.tasks.find((x) => x.id === e.dataTransfer.getData('text/kb-task')); if (t) { t.status = col.dataset.kbCol; saveState(); renderAll(); } });
     });
+    canvas.querySelectorAll('[data-kb-move]').forEach((sel) => { sel.onchange = (e) => { e.stopPropagation(); const t = state.tasks.find((x) => x.id === sel.dataset.kbMove); if (t) { t.status = sel.value; saveState(); renderAll(); } }; });
+    canvas.querySelectorAll('[data-kb-open]').forEach((el) => { el.onclick = (e) => { e.stopPropagation(); ui.selectedTaskId = el.dataset.kbOpen; ui.tasksSub = 'list'; setView('tasks'); }; });
     canvas.querySelectorAll('[data-kb-focus]').forEach((b) => { b.onclick = (e) => { e.stopPropagation(); const t = state.tasks.find((x) => x.id === b.dataset.kbFocus); if (t) startFocusForTask(t); }; });
   }
 
   function renderProjectsTimeline(canvas) {
     const tlStart = parseISO('2026-12-01').getTime(), tlEnd = parseISO('2028-07-01').getTime(), span = tlEnd - tlStart;
+    const todayMs = parseISO(todayStr()).getTime();
+    const todayPct = ((todayMs - tlStart) / span) * 100;
+    const showToday = todayPct >= 0 && todayPct <= 100;
     const months = ['Dec 26', 'Mar 27', 'Jun 27', 'Sep 27', 'Dec 27', 'Mar 28', 'Jun 28'];
     canvas.innerHTML = `<div class="card gantt-wrap"><div class="gantt-row" style="border-bottom:1px solid var(--border)"><div style="font-size:11px;font-weight:700;text-transform:uppercase;color:var(--text-muted)">Project / Film Arc</div><div style="display:flex;justify-content:space-between;font-size:11px;color:var(--text-muted)">${months.map((m) => `<span>${m}</span>`).join('')}</div></div>${state.projects.map((p) => {
       const s = Math.max(tlStart, parseISO(p.startDate || '2026-12-27').getTime()), e = Math.min(tlEnd, parseISO(p.endDate || '2028-06-30').getTime());
       const left = ((s - tlStart) / span) * 100, width = Math.max(4, ((e - s) / span) * 100);
-      return `<div class="gantt-row"><div><div style="font-weight:700;font-size:13px">${esc(p.name)}</div><div class="muted tabular" style="font-size:11px">${p.startDate} → ${p.endDate}</div></div><div class="gantt-track"><div class="gantt-bar" style="left:${left.toFixed(1)}%;width:${width.toFixed(1)}%;background:${p.color}">${esc(p.name)}</div></div></div>`;
+      const dots = (p.milestones || []).map((m) => {
+        const md = m.id.startsWith('ms_g') ? slideDate(m.date) : m.date;
+        const pct = ((parseISO(md).getTime() - tlStart) / span) * 100;
+        if (pct < 0 || pct > 100) return '';
+        return `<span title="◆ ${esc(m.title)} (${md})" style="position:absolute;left:${pct.toFixed(1)}%;top:50%;transform:translate(-50%,-50%);font-size:12px;color:${m.done ? 'var(--green)' : 'var(--amber)'};text-shadow:0 1px 4px rgba(0,0,0,0.8);z-index:4;pointer-events:auto">◆</span>`;
+      }).join('');
+      return `<div class="gantt-row"><div><div style="font-weight:700;font-size:13px">${esc(p.name)}</div><div class="muted tabular" style="font-size:11px">${p.startDate} → ${p.endDate}</div></div><div class="gantt-track">${showToday ? `<div title="Today (${todayStr()})" style="position:absolute;left:${todayPct.toFixed(1)}%;top:-4px;bottom:-4px;width:2px;background:var(--red);opacity:0.75;z-index:3"></div>` : ''}<div class="gantt-bar" style="left:${left.toFixed(1)}%;width:${width.toFixed(1)}%;background:${p.color}">${esc(p.name)}</div>${dots}</div></div>`;
     }).join('')}</div>`;
   }
 
@@ -960,7 +1250,7 @@
       <div class="view-header">
         <div><h1 class="view-title">18-Month Linked Short Film Roadmap</h1><div class="view-subtitle">1. Letters Never Sent → 2. Fall Into Place → 3. Sliding Doors → 4. The Loops · Dec 27, 2026 – Jun 30, 2028 (${rStats.done}/${rStats.total} deliverables · ${rStats.gatesPassed}/7 Gates)</div></div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
-          <div class="segmented"><button class="seg-btn" id="btnSlide2w">+2 Wks</button><button class="seg-btn" id="btnSlide4w">+4 Wks</button>${slideWks ? `<button class="seg-btn active" id="btnSlideReset">Reset (+${slideWks}w)</button>` : ''}</div>
+          <div class="segmented"><button class="seg-btn" id="btnSlide2w">+2 Wks</button><button class="seg-btn" id="btnSlide4w">+4 Wks</button><button class="seg-btn ${slideWks ? 'active' : ''}" id="btnSlideReset" ${slideWks ? '' : 'disabled style="opacity:0.5;cursor:default"'}>${slideWks ? `Reset (+${slideWks}w)` : 'Reset'}</button></div>
           <button class="btn btn-sm btn-primary" id="btnExportFilmIcs">Export Film .ics</button>
         </div>
       </div>
@@ -973,8 +1263,7 @@
     document.querySelectorAll('[data-rsub]').forEach((b) => { b.onclick = () => { ui.roadmapSub = b.dataset.rsub; renderAll(); }; });
     document.getElementById('btnSlide2w').onclick = () => { state.roadmap.slideDays = (state.roadmap.slideDays || 0) + 14; saveState(); toast('Slid Hard Gates & Freeze Days +2 weeks.'); renderAll(); };
     document.getElementById('btnSlide4w').onclick = () => { state.roadmap.slideDays = (state.roadmap.slideDays || 0) + 28; saveState(); toast('Slid Hard Gates & Freeze Days +4 weeks.'); renderAll(); };
-    const rReset = document.getElementById('btnSlideReset');
-    if (rReset) rReset.onclick = () => { state.roadmap.slideDays = 0; saveState(); toast('Reset Roadmap dates.'); renderAll(); };
+    document.getElementById('btnSlideReset').onclick = () => { if (!state.roadmap.slideDays) return; state.roadmap.slideDays = 0; saveState(); toast('Reset Roadmap dates.'); renderAll(); };
     document.getElementById('btnExportFilmIcs').onclick = () => exportICS({ events: true, shifts: false, gates: true, freeze: true, milestones: true });
 
     const canvas = document.getElementById('roadmapCanvas');
@@ -995,7 +1284,11 @@
         const gDate = slideDate(ph.gate.baseDate), daysLeft = daysBetween(todayStr(), gDate);
         return `<div class="phase-card">
           <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px"><div><h3 style="margin:0;font-size:15.5px">${esc(ph.title)}</h3><div class="muted" style="font-size:12px;margin-top:2px">${esc(ph.span)}</div></div><span class="badge ${ph.gate.passed ? 'badge-green' : 'badge-amber'}">◆ Gate ${ph.gate.num} · ${gDate} (${daysLeft >= 0 ? daysLeft + 'd' : 'passed'})</span></div>
-          ${ph.months.map((m) => `<div class="month-entry"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px"><strong style="font-size:13.5px">Month ${m.monthNum}: ${esc(m.label)}</strong><button class="btn btn-xs btn-secondary" data-block-month="${m.id}">+ Time-Block</button></div><div class="muted" style="font-size:12px;margin-bottom:4px"><strong style="color:var(--text-primary)">Study (~2h/wk):</strong> ${esc(m.study)}</div><div class="muted" style="font-size:12px;margin-bottom:8px"><strong style="color:var(--text-primary)">Acting / Drill (~1h/wk):</strong> ${esc(m.drill)}</div>${m.deliverables.map((d) => `<label style="display:flex;align-items:flex-start;gap:8px;padding:5px 0;font-size:12.5px;cursor:pointer"><input type="checkbox" data-del-ph="${ph.id}" data-del-m="${m.id}" data-del-id="${d.id}" ${d.done ? 'checked' : ''} style="margin-top:2px"><span style="${d.done ? 'text-decoration:line-through;color:var(--text-muted)' : ''}">${esc(d.text)}</span></label>`).join('')}</div>`).join('')}
+          ${ph.months.map((m) => {
+            const freeze = (state.roadmap.freezeDays || []).find((fr) => fr.monthNum === m.monthNum);
+            const freezeDate = freeze ? slideDate(freeze.baseDate) : '';
+            return `<div class="month-entry"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><strong style="font-size:13.5px">Month ${m.monthNum}: ${esc(m.label)}</strong>${freezeDate ? `<span class="badge badge-purple tabular" title="${freeze ? esc(freeze.note) : ''}">❄ Freeze: ${freezeDate}</span>` : ''}</div><button class="btn btn-xs btn-secondary" data-block-month="${m.id}">+ Time-Block</button></div><div class="muted" style="font-size:12px;margin-bottom:4px"><strong style="color:var(--text-primary)">Study (~2h/wk):</strong> ${esc(m.study)}</div><div class="muted" style="font-size:12px;margin-bottom:8px"><strong style="color:var(--text-primary)">Acting / Drill (~1h/wk):</strong> ${esc(m.drill)}</div>${m.deliverables.map((d) => `<label style="display:flex;align-items:flex-start;gap:8px;padding:5px 0;font-size:12.5px;cursor:pointer"><input type="checkbox" data-del-ph="${ph.id}" data-del-m="${m.id}" data-del-id="${d.id}" ${d.done ? 'checked' : ''} style="margin-top:2px"><span style="${d.done ? 'text-decoration:line-through;color:var(--text-muted)' : ''}">${esc(d.text)}</span></label>`).join('')}</div>`;
+          }).join('')}
           <div class="gate-banner ${ph.gate.passed ? 'passed' : ''}"><div style="flex:1;min-width:220px"><strong style="font-size:13px">◆ HARD GATE ${ph.gate.num} (${gDate}): ${esc(ph.gate.title)}</strong><div style="font-size:12px;opacity:0.9;margin-top:2px">${esc(ph.gate.criteria)}</div></div><button class="btn btn-xs ${ph.gate.passed ? 'btn-success' : 'btn-primary'}" data-toggle-gate="${ph.id}">${ph.gate.passed ? '✓ Gate Passed' : 'Mark Gate Passed'}</button></div>
         </div>`;
       }).join('')}`;
@@ -1010,7 +1303,7 @@
         if (!foundMonth) return;
         const target = todayStr(), slot = findFreeSlot(target, 90);
         state.events.push({ id: uid('ev'), title: `Film Block — ${foundMonth.label}`, date: target, startTime: slot.startTime, endTime: slot.endTime, calendarId: 'cal_film', recurrence: 'none', reminderMin: 15, constantReminder: false, projectId: foundPhase.projectId, notes: `Study: ${foundMonth.study}\nDrill: ${foundMonth.drill}` });
-        saveState(); toast(`Time-blocked 90m for "${foundMonth.label}" today at ${formatTime(slot.startTime)}`); renderAll();
+        saveState(); toast(slot.conflict ? `Time-blocked 90m for "${foundMonth.label}" at ${formatTime(slot.startTime)} (⚠ overlaps shift)` : `Time-blocked 90m for "${foundMonth.label}" today at ${formatTime(slot.startTime)}`, slot.conflict ? 'warn' : 'ok'); renderAll();
       };
     });
   }
@@ -1028,20 +1321,51 @@
   function renderRoadmapStatusCard(canvas) {
     const s = state.roadmap.statusCard;
     canvas.innerHTML = `<div class="tasks-3pane"><div class="card"><div class="card-header"><h3 class="card-title">STATUS_CARD.md (Folder 00)</h3><button class="btn btn-xs btn-primary" id="btnLogCheckin">Log Sunday Check-In</button></div><div class="form-grid"><div class="field"><label>Active Film</label><select class="select" id="scProject">${['1. Letters Never Sent', '2. Fall Into Place', '3. Sliding Doors', '4. The Loops'].map((f) => `<option value="${f}" ${s.project === f ? 'selected' : ''}>${f}</option>`).join('')}</select></div><div class="field"><label>Date / Month #</label><input class="input" id="scDateMonth" value="${esc(s.dateMonth)}"></div><div class="field"><label>Current Phase &amp; Gate</label><input class="input" id="scPhaseGate" value="${esc(s.phaseGate)}"></div><div class="field"><label>Hours Available</label><input class="input" id="scHours" value="${esc(s.hoursAvailable)}"></div><div class="field full"><label>Shipped Since Last Check-In</label><textarea class="textarea" id="scShipped">${esc(s.shipped)}</textarea></div><div class="field full"><label>ONE Primary Goal for Next Week</label><input class="input" id="scNextGoal" value="${esc(s.nextGoal)}"></div><div class="field full"><label>Current Blocker / Question</label><input class="input" id="scBlocker" value="${esc(s.blocker)}"></div><div class="field full"><label>Parking Lot (Post-June 2028)</label><input class="input" id="scParking" value="${esc(s.parkingLot)}"></div><div class="field full"><label>Locked Continuity Decisions</label><input class="input" id="scCont" value="${esc(s.lockedContinuity)}"></div></div></div>
-      <div style="display:flex;flex-direction:column;gap:12px"><div class="card"><div class="card-header"><h3 class="card-title">Live Markdown Output</h3><div style="display:flex;gap:6px"><button class="btn btn-xs btn-secondary" id="btnCopySc">Copy MD</button><button class="btn btn-xs btn-primary" id="btnDlSc">Download .md</button></div></div><pre id="scPreview" class="mono" style="margin:0;white-space:pre-wrap;font-size:11.5px;background:var(--bg-input);padding:12px;border-radius:8px;border:1px solid var(--border);color:var(--text-secondary)">${esc(buildStatusCardMarkdown())}</pre></div><div class="card"><div class="card-header"><h3 class="card-title">Check-In History (${(s.history || []).length})</h3></div>${(s.history || []).length === 0 ? `<div class="muted" style="font-size:12px">Click "Log Sunday Check-In" each Sunday to archive progress.</div>` : s.history.slice(0, 8).map((h) => `<div style="padding:8px;background:var(--bg-elevated);border-radius:8px;margin-bottom:6px;font-size:12px"><div style="display:flex;justify-content:space-between"><strong>${esc(h.date)}</strong><span class="muted">${esc(h.project)}</span></div><div class="muted" style="margin-top:3px">Goal: ${esc(h.nextGoal)}</div></div>`).join('')}</div></div></div>`;
+      <div style="display:flex;flex-direction:column;gap:12px"><div class="card"><div class="card-header"><h3 class="card-title">Live Markdown Output</h3><div style="display:flex;gap:6px"><button class="btn btn-xs btn-secondary" id="btnCopySc">Copy MD</button><button class="btn btn-xs btn-primary" id="btnDlSc">Download .md</button></div></div><pre id="scPreview" class="mono" style="margin:0;white-space:pre-wrap;font-size:11.5px;background:var(--bg-input);padding:12px;border-radius:8px;border:1px solid var(--border);color:var(--text-secondary)">${esc(buildStatusCardMarkdown())}</pre></div><div class="card"><div class="card-header"><h3 class="card-title">Check-In History (${(s.history || []).length})</h3></div>${(s.history || []).length === 0 ? `<div class="muted" style="font-size:12px">Click "Log Sunday Check-In" each Sunday to archive progress.</div>` : s.history.slice(0, 8).map((h, idx) => `<div style="padding:8px;background:var(--bg-elevated);border-radius:8px;margin-bottom:6px;font-size:12px"><div style="display:flex;justify-content:space-between;align-items:center;gap:6px"><strong class="tabular">${esc(h.date)}</strong><div style="display:flex;align-items:center;gap:6px"><span class="muted">${esc(h.project)}</span><button class="btn btn-xs btn-ghost" data-view-sc="${idx}">View</button></div></div><div class="muted" style="margin-top:3px">Goal: ${esc(h.nextGoal)}</div></div>`).join('')}</div></div></div>`;
 
     [['scProject', 'project'], ['scDateMonth', 'dateMonth'], ['scPhaseGate', 'phaseGate'], ['scHours', 'hoursAvailable'], ['scShipped', 'shipped'], ['scNextGoal', 'nextGoal'], ['scBlocker', 'blocker'], ['scParking', 'parkingLot'], ['scCont', 'lockedContinuity']].forEach(([id, key]) => {
-      document.getElementById(id).oninput = (e) => { state.roadmap.statusCard[key] = e.target.value; saveState(); document.getElementById('scPreview').textContent = buildStatusCardMarkdown(); };
+      const el = document.getElementById(id);
+      const sync = (e) => { state.roadmap.statusCard[key] = e.target.value; saveState(); document.getElementById('scPreview').textContent = buildStatusCardMarkdown(); };
+      el.oninput = sync;
+      el.onchange = sync;
     });
-    document.getElementById('btnCopySc').onclick = () => { navigator.clipboard && navigator.clipboard.writeText(buildStatusCardMarkdown()); toast('Copied STATUS_CARD.md!'); };
+    document.getElementById('btnCopySc').onclick = () => {
+      const md = buildStatusCardMarkdown();
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(md).then(() => toast('Copied STATUS_CARD.md!')).catch(() => toast('Copy failed — use Download .md', 'warn'));
+      else toast('Clipboard unavailable — use Download .md', 'warn');
+    };
     document.getElementById('btnDlSc').onclick = () => { downloadFile('STATUS_CARD.md', buildStatusCardMarkdown(), 'text/markdown'); toast('Downloaded STATUS_CARD.md'); };
-    document.getElementById('btnLogCheckin').onclick = () => { state.roadmap.statusCard.history = state.roadmap.statusCard.history || []; state.roadmap.statusCard.history.unshift({ date: todayStr(), project: s.project, nextGoal: s.nextGoal, snapshot: buildStatusCardMarkdown() }); saveState(); toast('Logged Sunday Status Check-In!'); renderAll(); };
+    document.getElementById('btnLogCheckin').onclick = () => {
+      const now = new Date();
+      const stamp = `${todayStr()} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+      state.roadmap.statusCard.history = state.roadmap.statusCard.history || [];
+      state.roadmap.statusCard.history.unshift({
+        date: stamp,
+        project: s.project,
+        nextGoal: s.nextGoal,
+        snapshot: buildStatusCardMarkdown(),
+        fields: { project: s.project, dateMonth: s.dateMonth, phaseGate: s.phaseGate, hoursAvailable: s.hoursAvailable, shipped: s.shipped, nextGoal: s.nextGoal, blocker: s.blocker, parkingLot: s.parkingLot, lockedContinuity: s.lockedContinuity }
+      });
+      saveState(); toast('Logged Sunday Status Check-In!'); renderAll();
+    };
+    canvas.querySelectorAll('[data-view-sc]').forEach((b) => {
+      b.onclick = () => {
+        const entry = (s.history || [])[Number(b.dataset.viewSc)];
+        if (!entry) return;
+        openModal(`Check-In Snapshot — ${entry.date}`, `<pre class="mono" style="margin:0;white-space:pre-wrap;font-size:12px;background:var(--bg-input);padding:12px;border-radius:8px;border:1px solid var(--border)">${esc(entry.snapshot || '')}</pre>`, `${entry.fields ? `<button class="btn btn-sm btn-secondary" id="scRestoreSnap">Restore to Editor</button>` : ''}<button class="btn btn-sm btn-primary" id="mCancel">Close</button>`);
+        document.getElementById('mCancel').onclick = closeModal;
+        const rb = document.getElementById('scRestoreSnap');
+        if (rb) rb.onclick = () => { Object.assign(state.roadmap.statusCard, entry.fields); saveState(); closeModal(); renderAll(); toast('Restored check-in snapshot.'); };
+      };
+    });
   }
 
   function renderRoadmapRhythm(canvas) {
     const r = state.roadmap.rhythm;
     const totalWk = (r.studyHours || 0) + (r.actingHours || 0) + (r.makingHours || 0) + (r.checkinHours || 0);
-    const ratio = r.studyHours > 0 ? (r.makingHours / r.studyHours) : r.makingHours;
+    const ratio = r.studyHours > 0 ? (r.makingHours / r.studyHours) : (r.makingHours > 0 ? r.makingHours : 0);
+    const pacePct = Math.min(100, Math.round((totalWk / 10) * 100));
+    const ratioPct = Math.min(100, Math.round((ratio / 3) * 100));
     const blocks = [
       { key: 'studyHours', label: 'Targeted Study', target: '~2 hrs/wk', hint: 'Only learn craft needed this month; pause tutorials once ready.' },
       { key: 'actingHours', label: 'Acting & Drills', target: '~1 hr/wk', hint: 'Phone monologues, eye-line drills, lighting or Foley. Review muted once.' },
@@ -1051,7 +1375,10 @@
     const films = [{ key: 'f1', name: '1. Letters Never Sent (3-4p)' }, { key: 'f2', name: '2. Fall Into Place (3-4p)' }, { key: 'f3', name: '3. Sliding Doors (3-4p)' }, { key: 'f4', name: '4. The Loops (10-15p)' }];
 
     canvas.innerHTML = `
-      <div class="kpi-grid"><div class="kpi-card"><div class="kpi-label">Weekly Pace (Target 6-10h)</div><div class="kpi-val" style="color:${totalWk >= 6 && totalWk <= 11 ? 'var(--green)' : 'var(--amber)'}">${totalWk.toFixed(1)}h</div><div class="kpi-sub">Sustainable cadence</div></div><div class="kpi-card"><div class="kpi-label">Making : Study Ratio</div><div class="kpi-val" style="color:${ratio >= 2 ? 'var(--green)' : 'var(--red)'}">${ratio.toFixed(1)} : 1</div><div class="kpi-sub">${ratio >= 2 ? 'Healthy ≥ 2:1 making lead' : 'Too many tutorials — go shoot/write!'}</div></div></div>
+      <div class="kpi-grid">
+        <div class="kpi-card"><div class="kpi-label">Weekly Pace (Target 6-10h)</div><div class="kpi-val" style="color:${totalWk >= 6 && totalWk <= 11 ? 'var(--green)' : 'var(--amber)'}">${totalWk.toFixed(1)}h</div><div class="progress-track" style="margin:6px 0"><div class="progress-fill" style="width:${pacePct}%;background:${totalWk >= 6 && totalWk <= 11 ? 'var(--green)' : 'var(--amber)'}"></div></div><div class="kpi-sub">Sustainable cadence</div></div>
+        <div class="kpi-card"><div class="kpi-label">Making : Study Ratio</div><div class="kpi-val" style="color:${ratio >= 2 ? 'var(--green)' : 'var(--red)'}">${ratio.toFixed(1)} : 1</div><div class="progress-track" style="margin:6px 0"><div class="progress-fill" style="width:${ratioPct}%;background:${ratio >= 2 ? 'var(--green)' : 'var(--red)'}"></div></div><div class="kpi-sub">${ratio >= 2 ? 'Healthy ≥ 2:1 making lead' : 'Too many tutorials — go shoot/write!'}</div></div>
+      </div>
       <div class="tasks-3pane">
         <div class="card"><div class="card-header"><h3 class="card-title">Weekly Rhythm Tracker</h3><button class="btn btn-xs btn-ghost" id="btnResetRhythm">New Week (0h)</button></div>${blocks.map((b) => `<div style="padding:10px;background:var(--bg-elevated);border-radius:8px;margin-bottom:8px"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><div><strong>${b.label}</strong> <span class="badge">${b.target}</span><div class="muted" style="font-size:11.5px;margin-top:2px">${b.hint}</div></div><div style="display:flex;align-items:center;gap:6px"><button class="btn btn-xs btn-ghost" data-rh-key="${b.key}" data-rh-delta="-0.5">-0.5</button><strong class="tabular" style="min-width:42px;text-align:center">${(r[b.key] || 0).toFixed(1)}h</strong><button class="btn btn-xs btn-primary" data-rh-key="${b.key}" data-rh-delta="0.5">+0.5</button></div></div></div>`).join('')}</div>
         <div style="display:flex;flex-direction:column;gap:12px">
@@ -1061,7 +1388,7 @@
       </div>`;
 
     document.getElementById('btnResetRhythm').onclick = () => { r.studyHours = 0; r.actingHours = 0; r.makingHours = 0; r.checkinHours = 0; saveState(); renderAll(); };
-    canvas.querySelectorAll('[data-rh-key]').forEach((b) => { b.onclick = () => { const k = b.dataset.rhKey; r[k] = Math.max(0, Math.round(((r[k] || 0) + Number(b.dataset.rhDelta)) * 10) / 10); saveState(); renderAll(); }; });
+    canvas.querySelectorAll('[data-rh-key]').forEach((b) => { b.onclick = () => { const k = b.dataset.rhKey; r[k] = Math.max(0, Math.round(((r[k] || 0) + Number(b.dataset.rhDelta)) * 100) / 100); saveState(); renderAll(); }; });
     canvas.querySelectorAll('[data-dr-key]').forEach((b) => { b.onclick = () => { const k = b.dataset.drKey; r.drafts[k] = Math.max(0, Math.min(3, (r.drafts[k] || 0) + Number(b.dataset.drDelta))); saveState(); renderAll(); }; });
     canvas.querySelectorAll('[data-rule-key]').forEach((cb) => { cb.onchange = () => { r.rules[cb.dataset.ruleKey] = cb.checked; saveState(); }; });
   }
@@ -1099,7 +1426,7 @@
     if (focusTimer.mode !== 'break') {
       state.focusLogs.push({ id: uid('fl'), date: todayStr(), minutes: mins, taskTitle: task ? task.title : `${focusTimer.rhythmCategory} block`, category: focusTimer.rhythmCategory });
       const key = { making: 'makingHours', study: 'studyHours', acting: 'actingHours', checkin: 'checkinHours' }[focusTimer.rhythmCategory];
-      if (key) state.roadmap.rhythm[key] = Math.round(((state.roadmap.rhythm[key] || 0) + Math.round((mins / 60) * 10) / 10) * 10) / 10;
+      if (key) state.roadmap.rhythm[key] = Math.round(((state.roadmap.rhythm[key] || 0) + mins / 60) * 100) / 100;
       saveState(); toast(`Logged ${mins}m focus session (${focusTimer.rhythmCategory})!`);
     } else if (!manualLog) toast('Break complete!');
     setFocusMode(focusTimer.mode); renderAll();
@@ -1169,21 +1496,37 @@
   // ==================== VIEW 7: NOTES & COUNTDOWNS ====================
   function renderNotesView(main) {
     const today = todayStr();
-    const filteredNotes = state.notes.filter((n) => !ui.noteSearch || (n.title + ' ' + n.body + ' ' + n.tag).toLowerCase().includes(ui.noteSearch.toLowerCase())).sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0));
     main.innerHTML = `
       <div class="view-header"><div><h1 class="view-title">Notes &amp; Countdowns</h1><div class="view-subtitle">Pin Hard Gate &amp; custom countdowns to the top ribbon, and capture film sparks &amp; Parking Lot notes.</div></div><div style="display:flex;gap:8px"><button class="btn btn-sm btn-secondary" id="btnAddCountdown">+ Countdown</button><button class="btn btn-sm btn-primary" id="btnAddNote">+ Note</button></div></div>
       <div class="card" style="margin-bottom:16px"><div class="card-header"><h3 class="card-title">Live Countdowns (Hard Gates + Custom)</h3><span class="badge badge-amber">${state.roadmap.phases.filter((p) => !p.gate.passed).length} Active Gates</span></div><div class="kpi-grid" style="margin-bottom:0">${state.roadmap.phases.map((ph) => { const d = slideDate(ph.gate.baseDate), diff = daysBetween(today, d); return `<div class="kpi-card" style="border-left:3px solid ${ph.gate.passed ? 'var(--green)' : 'var(--amber)'}"><div class="kpi-label">◆ Gate ${ph.gate.num} · ${d}</div><div class="kpi-val" style="font-size:20px;color:${ph.gate.passed ? 'var(--green)' : diff <= 30 ? 'var(--red)' : 'var(--amber)'}">${ph.gate.passed ? 'PASSED' : diff === 0 ? 'TODAY' : diff > 0 ? diff + ' days' : Math.abs(diff) + 'd overdue'}</div><div class="kpi-sub">${esc(ph.gate.title)}</div></div>`; }).join('')}${state.countdowns.map((c) => { const diff = daysBetween(today, c.date); return `<div class="kpi-card" style="border-left:3px solid ${c.color || 'var(--cyan)'}"><div style="display:flex;justify-content:space-between;align-items:center"><span class="kpi-label">${c.date}</span><div style="display:flex;gap:4px"><button class="btn btn-xs btn-ghost" data-pin-cd="${c.id}">${c.pinned ? '📌' : 'Pin'}</button><button class="btn btn-xs btn-ghost" data-del-cd="${c.id}">&times;</button></div></div><div class="kpi-val" style="font-size:20px;color:${c.color || 'var(--cyan)'}">${diff >= 0 ? diff + ' days' : Math.abs(diff) + 'd ago'}</div><div class="kpi-sub">${esc(c.title)}</div></div>`; }).join('')}</div></div>
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px"><input class="input" id="noteSearchInput" style="max-width:300px" placeholder="Search notes or #tags..." value="${esc(ui.noteSearch)}"><span class="muted" style="font-size:12px">${filteredNotes.length} notes</span></div>
-      <div class="notes-grid">${filteredNotes.map((n) => `<div class="note-card" style="border-top-color:${n.color || 'var(--accent)'}"><div style="display:flex;justify-content:space-between;align-items:flex-start;gap:6px"><strong style="font-size:14px">${n.pinned ? '📌 ' : ''}${esc(n.title)}</strong><span class="badge">#${esc(n.tag || 'note')}</span></div><div style="font-size:12.5px;color:var(--text-secondary);white-space:pre-wrap;flex:1">${esc(n.body)}</div><div style="display:flex;justify-content:space-between;align-items:center;padding-top:8px;border-top:1px solid var(--border-subtle)"><span class="dim" style="font-size:11px">${n.updatedAt || ''}</span><div style="display:flex;gap:4px"><button class="btn btn-xs btn-ghost" data-note-totask="${n.id}">→ Task</button><button class="btn btn-xs btn-secondary" data-edit-note="${n.id}">Edit</button><button class="btn btn-xs btn-ghost" data-del-note="${n.id}">&times;</button></div></div></div>`).join('')}</div>`;
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px"><input class="input" id="noteSearchInput" style="max-width:300px" placeholder="Search notes or #tags..." value="${esc(ui.noteSearch)}"><span class="muted" style="font-size:12px" id="notesCountLabel"></span></div>
+      <div id="notesGridWrap"></div>`;
 
     document.getElementById('btnAddCountdown').onclick = () => openCountdownModal();
     document.getElementById('btnAddNote').onclick = () => openNoteModal();
-    document.getElementById('noteSearchInput').oninput = (e) => { ui.noteSearch = e.target.value; renderAll(); };
+    document.getElementById('noteSearchInput').oninput = (e) => { ui.noteSearch = e.target.value; renderNotesGridOnly(); };
     main.querySelectorAll('[data-pin-cd]').forEach((b) => { b.onclick = () => { const c = state.countdowns.find((x) => x.id === b.dataset.pinCd); if (c) { c.pinned = !c.pinned; saveState(); renderAll(); } }; });
     main.querySelectorAll('[data-del-cd]').forEach((b) => { b.onclick = () => { state.countdowns = state.countdowns.filter((x) => x.id !== b.dataset.delCd); saveState(); renderAll(); }; });
-    main.querySelectorAll('[data-edit-note]').forEach((b) => { b.onclick = () => openNoteModal(state.notes.find((x) => x.id === b.dataset.editNote)); });
-    main.querySelectorAll('[data-del-note]').forEach((b) => { b.onclick = () => { state.notes = state.notes.filter((x) => x.id !== b.dataset.delNote); saveState(); renderAll(); }; });
-    main.querySelectorAll('[data-note-totask]').forEach((b) => { b.onclick = () => { const n = state.notes.find((x) => x.id === b.dataset.noteTotask); if (!n) return; state.tasks.unshift({ id: uid('t'), title: n.title, projectId: 'proj_f1', priority: 'p2', quadrant: 'q2', status: 'todo', dueDate: todayStr(), scheduledDate: '', scheduledStart: '', durationMin: 45, tags: [n.tag || 'note'], constantReminder: false, notes: n.body, checklist: [] }); saveState(); toast(`Created task from "${n.title}"`); renderAll(); }; });
+    renderNotesGridOnly();
+  }
+
+  function renderNotesGridOnly() {
+    const wrap = document.getElementById('notesGridWrap');
+    if (!wrap) return;
+    const q = (ui.noteSearch || '').toLowerCase();
+    const filteredNotes = state.notes
+      .filter((n) => !q || (n.title + ' ' + n.body + ' ' + n.tag).toLowerCase().includes(q))
+      .sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0));
+    const countEl = document.getElementById('notesCountLabel');
+    if (countEl) countEl.textContent = `${filteredNotes.length} note${filteredNotes.length === 1 ? '' : 's'}`;
+    wrap.innerHTML = filteredNotes.length === 0
+      ? `<div class="card muted">No notes match "${esc(ui.noteSearch)}".</div>`
+      : `<div class="notes-grid">${filteredNotes.map((n) => `<div class="note-card" style="border-top-color:${n.color || 'var(--accent)'}"><div style="display:flex;justify-content:space-between;align-items:flex-start;gap:6px"><strong style="font-size:14px">${n.pinned ? '📌 ' : ''}${esc(n.title)}</strong><div style="display:flex;align-items:center;gap:4px;flex-shrink:0"><span class="badge">#${esc(n.tag || 'note')}</span><button class="btn btn-xs btn-ghost" data-pin-note="${n.id}" title="${n.pinned ? 'Unpin note' : 'Pin note'}">${n.pinned ? 'Unpin' : 'Pin'}</button></div></div><div style="font-size:12.5px;color:var(--text-secondary);white-space:pre-wrap;flex:1">${esc(n.body)}</div><div style="display:flex;justify-content:space-between;align-items:center;padding-top:8px;border-top:1px solid var(--border-subtle)"><span class="dim" style="font-size:11px">${n.updatedAt || ''}</span><div style="display:flex;gap:4px"><button class="btn btn-xs btn-ghost" data-note-totask="${n.id}">→ Task</button><button class="btn btn-xs btn-secondary" data-edit-note="${n.id}">Edit</button><button class="btn btn-xs btn-ghost" data-del-note="${n.id}">&times;</button></div></div></div>`).join('')}</div>`;
+
+    wrap.querySelectorAll('[data-pin-note]').forEach((b) => { b.onclick = () => { const n = state.notes.find((x) => x.id === b.dataset.pinNote); if (n) { n.pinned = !n.pinned; saveState(); renderNotesGridOnly(); } }; });
+    wrap.querySelectorAll('[data-edit-note]').forEach((b) => { b.onclick = () => openNoteModal(state.notes.find((x) => x.id === b.dataset.editNote)); });
+    wrap.querySelectorAll('[data-del-note]').forEach((b) => { b.onclick = () => { state.notes = state.notes.filter((x) => x.id !== b.dataset.delNote); saveState(); renderNotesGridOnly(); }; });
+    wrap.querySelectorAll('[data-note-totask]').forEach((b) => { b.onclick = () => { const n = state.notes.find((x) => x.id === b.dataset.noteTotask); if (!n) return; state.tasks.unshift({ id: uid('t'), title: n.title, projectId: 'proj_f1', priority: 'p2', quadrant: 'q2', status: 'todo', dueDate: todayStr(), scheduledDate: '', scheduledStart: '', durationMin: 45, tags: [n.tag || 'note'], constantReminder: false, notes: n.body, checklist: [] }); saveState(); toast(`Created task from "${n.title}"`); renderNav(); }; });
   }
 
   // ==================== VIEW 8: INSIGHTS & ANALYTICS ====================
@@ -1240,7 +1583,7 @@
     document.getElementById('btnExportIcs').onclick = () => exportICS({ events: document.getElementById('icsEv').checked, shifts: document.getElementById('icsSh').checked, gates: document.getElementById('icsGa').checked, freeze: document.getElementById('icsFr').checked, milestones: document.getElementById('icsMs').checked });
     document.getElementById('inputImportIcs').onchange = (e) => { const f = e.target.files[0]; if (!f) return; const r = new FileReader(); r.onload = () => importICS(r.result); r.readAsText(f); };
     document.getElementById('btnExportJson').onclick = () => { downloadFile(`chronos-studio-backup-${todayStr()}.json`, JSON.stringify(state, null, 2), 'application/json'); toast('Downloaded JSON backup!'); };
-    document.getElementById('inputImportJson').onchange = (e) => { const f = e.target.files[0]; if (!f) return; const r = new FileReader(); r.onload = () => { try { const p = JSON.parse(r.result); if (!p.events || !p.tasks) throw new Error(); state = p; saveState(); toast('Restored workspace!'); renderAll(); } catch (err) { toast('Invalid JSON backup.', 'error'); } }; r.readAsText(f); };
+    document.getElementById('inputImportJson').onchange = (e) => { const f = e.target.files[0]; if (!f) return; const r = new FileReader(); r.onload = () => { try { const p = JSON.parse(r.result); if (!p || !Array.isArray(p.events) || !Array.isArray(p.tasks)) throw new Error(); state = mergeWithDefaults(p); saveState(); toast('Restored workspace!'); renderAll(); } catch (err) { toast('Invalid JSON backup.', 'error'); } }; r.readAsText(f); };
     document.getElementById('btnResetFactory').onclick = () => { if (!confirm('Reset Chronos Studio to default 18-Month Film Plan data?')) return; state = createDefaultState(); saveState(); toast('Workspace reset.'); renderAll(); };
     [['setTheme', 'theme'], ['setAccent', 'accent'], ['setClock', 'timeFormat'], ['setWeekStart', 'weekStart', (el) => Number(el.value)], ['setTz1', 'primaryTz'], ['setTz2', 'secondaryTz'], ['setCurr', 'currency'], ['setOt', 'overtimeThreshold', (el) => Number(el.value) || 40], ['setShowRibbon', 'showCountdownRibbon', (el) => el.checked], ['setGeminiKey', 'geminiApiKey']].forEach(([id, key, fn]) => {
       const el = document.getElementById(id); if (el) el.onchange = () => { state.settings[key] = fn ? fn(el) : el.value; saveState(); renderAll(); };
@@ -1253,12 +1596,19 @@
   function downloadFile(filename, content, mime) { const blob = new Blob([content], { type: mime }); const url = URL.createObjectURL(blob); const a = document.createElement('a'); a.href = url; a.download = filename; document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 300); }
 
   function exportICS(opts) {
-    const lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Chronos Studio//Ultimate PWA//EN', 'CALSCALE:GREGORIAN', 'X-WR-CALNAME:Chronos Studio Schedule'];
+    const tzName = state.settings.primaryTz || 'Europe/London';
+    const lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Chronos Studio//Ultimate PWA//EN', 'CALSCALE:GREGORIAN', 'X-WR-CALNAME:Chronos Studio Schedule', `X-WR-TIMEZONE:${tzName}`];
     const stamp = new Date().toISOString().replace(/[-:]/g, '').slice(0, 15) + 'Z';
+    const byDayCodes = ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'];
     const pushEv = ({ uidStr, summary, desc, date, start, end, rrule }) => {
       lines.push('BEGIN:VEVENT', `UID:${uidStr}@chronos-studio`, `DTSTAMP:${stamp}`);
-      if (start) lines.push(`DTSTART:${icsDate(date, start)}`, `DTEND:${icsDate(date, end || minToTime(timeToMin(start) + 60))}`);
-      else lines.push(`DTSTART;VALUE=DATE:${icsDate(date)}`, `DTEND;VALUE=DATE:${icsDate(addDaysISO(date, 1))}`);
+      if (start) {
+        const endTime = end || minToTime(timeToMin(start) + 60);
+        const endDate = timeToMin(endTime) <= timeToMin(start) ? addDaysISO(date, 1) : date;
+        lines.push(`DTSTART:${icsDate(date, start)}`, `DTEND:${icsDate(endDate, endTime)}`);
+      } else {
+        lines.push(`DTSTART;VALUE=DATE:${icsDate(date)}`, `DTEND;VALUE=DATE:${icsDate(addDaysISO(date, 1))}`);
+      }
       if (rrule) lines.push(`RRULE:${rrule}`);
       lines.push(`SUMMARY:${icsEsc(summary)}`);
       if (desc) lines.push(`DESCRIPTION:${icsEsc(desc)}`);
@@ -1266,7 +1616,13 @@
     };
     if (opts.events) {
       const rMap = { daily: 'FREQ=DAILY', weekdays: 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR', weekly: 'FREQ=WEEKLY', monthly: 'FREQ=MONTHLY', yearly: 'FREQ=YEARLY' };
-      state.events.forEach((ev) => pushEv({ uidStr: ev.id, summary: ev.title, desc: ev.notes, date: ev.date, start: ev.startTime, end: ev.endTime, rrule: rMap[ev.recurrence] || '' }));
+      state.events.forEach((ev) => {
+        let rrule = rMap[ev.recurrence] || '';
+        if (ev.recurrence === 'weekly' && Array.isArray(ev.recurrenceDays) && ev.recurrenceDays.length) {
+          rrule = `FREQ=WEEKLY;BYDAY=${ev.recurrenceDays.map((d) => byDayCodes[d]).filter(Boolean).join(',')}`;
+        }
+        pushEv({ uidStr: ev.id, summary: ev.title, desc: ev.notes, date: ev.date, start: ev.startTime, end: ev.endTime, rrule });
+      });
     }
     if (opts.shifts) Object.entries(state.shifts).forEach(([iso, tplId]) => { const tpl = state.shiftTemplates.find((x) => x.id === tplId); if (tpl) pushEv({ uidStr: `sh_${iso}`, summary: `[SHIFT ${tpl.code}] ${tpl.name}`, desc: `${tpl.start}-${tpl.end}`, date: iso, start: tpl.start, end: tpl.end }); });
     if (opts.gates) state.roadmap.phases.forEach((ph) => pushEv({ uidStr: ph.gate.id, summary: `◆ ${ph.gate.title}`, desc: ph.gate.criteria, date: slideDate(ph.gate.baseDate) }));
@@ -1278,16 +1634,18 @@
   }
 
   function importICS(text) {
-    const blocks = String(text || '').split('BEGIN:VEVENT').slice(1);
+    const unfolded = String(text || '').replace(/\r?\n[ \t]/g, '');
+    const blocks = unfolded.split('BEGIN:VEVENT').slice(1);
     let added = 0;
     blocks.forEach((blk) => {
-      const getVal = (key) => { const m = blk.match(new RegExp(`${key}[^:]*:([^\\r\\n]+)`)); return m ? m[1].trim() : ''; };
-      const summary = getVal('SUMMARY').replace(/\\,/g, ',').replace(/\\n/g, ' '), dtStart = getVal('DTSTART'), dtEnd = getVal('DTEND');
+      const getVal = (key) => { const m = blk.match(new RegExp(`^${key}(?:;[^:]*)?:([^\\r\\n]+)`, 'm')); return m ? m[1].trim() : ''; };
+      const summary = getVal('SUMMARY').replace(/\\,/g, ',').replace(/\\;/g, ';').replace(/\\n/g, ' ').replace(/\\\\/g, '\\');
+      const dtStart = getVal('DTSTART'), dtEnd = getVal('DTEND');
       if (!summary || dtStart.length < 8) return;
       const iso = `${dtStart.slice(0, 4)}-${dtStart.slice(4, 6)}-${dtStart.slice(6, 8)}`;
       const startTime = dtStart.includes('T') && dtStart.length >= 13 ? `${dtStart.slice(9, 11)}:${dtStart.slice(11, 13)}` : '09:00';
       const endTime = dtEnd.includes('T') && dtEnd.length >= 13 ? `${dtEnd.slice(9, 11)}:${dtEnd.slice(11, 13)}` : minToTime(timeToMin(startTime) + 60);
-      state.events.push({ id: uid('ics'), title: summary, date: iso, startTime, endTime, calendarId: 'cal_apple', recurrence: 'none', reminderMin: 15, constantReminder: false, notes: getVal('DESCRIPTION').replace(/\\n/g, '\n') });
+      state.events.push({ id: uid('ics'), title: summary, date: iso, startTime, endTime, calendarId: 'cal_apple', recurrence: 'none', reminderMin: 15, constantReminder: false, notes: getVal('DESCRIPTION').replace(/\\n/g, '\n').replace(/\\,/g, ',').replace(/\\;/g, ';').replace(/\\\\/g, '\\') });
       added++;
     });
     saveState(); toast(added ? `Imported ${added} event(s)!` : 'No VEVENT entries found.', added ? 'ok' : 'warn'); renderAll();
@@ -1295,15 +1653,29 @@
 
   // ==================== MODALS & DAILY REVIEW ====================
   function openModal(title, bodyHTML, footerHTML) {
+    ui.lastFocusedEl = document.activeElement;
     document.getElementById('modalTitle').textContent = title;
     document.getElementById('modalBody').innerHTML = bodyHTML;
     document.getElementById('modalFooter').innerHTML = footerHTML;
     document.getElementById('modalOverlay').classList.remove('hidden');
+    setTimeout(() => {
+      const firstInput = document.querySelector('#modalBody input:not([type="checkbox"]), #modalBody textarea, #modalBody select, #modalFooter button');
+      if (firstInput) firstInput.focus();
+    }, 20);
   }
-  function closeModal() { document.getElementById('modalOverlay').classList.add('hidden'); }
+  function closeModal() {
+    const ov = document.getElementById('modalOverlay');
+    if (ov.classList.contains('hidden')) return;
+    ov.classList.add('hidden');
+    if (ui.lastFocusedEl && typeof ui.lastFocusedEl.focus === 'function') {
+      try { ui.lastFocusedEl.focus(); } catch (e) {}
+    }
+  }
 
   function openEventModal(ev, defaultDate, defaultStart) {
     const isEdit = !!ev, d = ev ? ev.date : (defaultDate || todayStr()), st = ev ? ev.startTime : (defaultStart || '18:00'), en = ev ? ev.endTime : minToTime(timeToMin(st) + 60);
+    const initialRecDays = (ev && Array.isArray(ev.recurrenceDays) && ev.recurrenceDays.length) ? [...ev.recurrenceDays] : [parseISO(d).getDay()];
+    const dayOpts = [[1, 'Mon'], [2, 'Tue'], [3, 'Wed'], [4, 'Thu'], [5, 'Fri'], [6, 'Sat'], [0, 'Sun']];
     openModal(isEdit ? 'Edit Calendar Event' : 'New Calendar Event', `
       <div id="evConflictBox" class="hidden" style="padding:8px 10px;border-radius:8px;background:var(--red-soft);color:var(--red);font-size:12px;font-weight:600"></div>
       <div class="field"><label>Title</label><input class="input" id="mEvTitle" value="${esc(ev ? ev.title : '')}" placeholder="e.g., Indoor Lighting + POV Test"></div>
@@ -1312,8 +1684,12 @@
         <div class="field"><label>Calendar Layer</label><select class="select" id="mEvCal">${state.calendars.map((c) => `<option value="${c.id}" ${(ev ? ev.calendarId : 'cal_film') === c.id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></div>
         <div class="field"><label>Start Time</label><input class="input" type="time" id="mEvStart" value="${st}"></div>
         <div class="field"><label>End Time</label><input class="input" type="time" id="mEvEnd" value="${en}"></div>
-        <div class="field"><label>Recurrence</label><select class="select" id="mEvRec">${[['none', 'Does not repeat'], ['daily', 'Daily'], ['weekdays', 'Weekdays'], ['weekly', 'Weekly'], ['monthly', 'Monthly'], ['yearly', 'Yearly']].map(([k, l]) => `<option value="${k}" ${(ev ? ev.recurrence : 'none') === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+        <div class="field"><label>Recurrence</label><select class="select" id="mEvRec">${[['none', 'Does not repeat'], ['daily', 'Daily'], ['weekdays', 'Weekdays'], ['weekly', 'Weekly (Custom Days)'], ['monthly', 'Monthly'], ['yearly', 'Yearly']].map(([k, l]) => `<option value="${k}" ${(ev ? ev.recurrence : 'none') === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
         <div class="field"><label>Linked Project</label><select class="select" id="mEvProj"><option value="">None</option>${state.projects.map((p) => `<option value="${p.id}" ${(ev && ev.projectId === p.id) ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></div>
+      </div>
+      <div class="field ${(ev && ev.recurrence === 'weekly') ? '' : 'hidden'}" id="mEvWeekDaysRow">
+        <label>Repeat on Days</label>
+        <div class="dow-pills">${dayOpts.map(([num, lbl]) => `<button type="button" class="dow-pill ${initialRecDays.includes(num) ? 'active' : ''}" data-rec-dow="${num}">${lbl}</button>`).join('')}</div>
       </div>
       <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer"><input type="checkbox" id="mEvConst" ${ev && ev.constantReminder ? 'checked' : ''}><span><strong>Constant Reminder</strong></span></label>
       <div class="field"><label>Notes</label><textarea class="textarea" id="mEvNotes">${esc(ev ? ev.notes : '')}</textarea></div>`,
@@ -1324,12 +1700,44 @@
       const box = document.getElementById('evConflictBox');
       if (c) { box.classList.remove('hidden'); box.textContent = `⚠ Shift Conflict: overlaps ${c.name} (${c.start}-${c.end})`; } else box.classList.add('hidden');
     };
-    checkConf(); ['mEvDate', 'mEvStart', 'mEvEnd'].forEach((id) => { document.getElementById(id).onchange = checkConf; });
+    checkConf();
+    ['mEvDate', 'mEvStart', 'mEvEnd'].forEach((id) => {
+      const el = document.getElementById(id);
+      el.onchange = checkConf;
+      el.oninput = checkConf;
+    });
+    const recSel = document.getElementById('mEvRec');
+    const wkRow = document.getElementById('mEvWeekDaysRow');
+    recSel.onchange = () => { wkRow.classList.toggle('hidden', recSel.value !== 'weekly'); };
+    const selectedDays = new Set(initialRecDays);
+    wkRow.querySelectorAll('[data-rec-dow]').forEach((btn) => {
+      btn.onclick = () => {
+        const dNum = Number(btn.dataset.recDow);
+        if (selectedDays.has(dNum) && selectedDays.size > 1) selectedDays.delete(dNum);
+        else selectedDays.add(dNum);
+        btn.classList.toggle('active', selectedDays.has(dNum));
+      };
+    });
     document.getElementById('mCancel').onclick = closeModal;
     if (isEdit) document.getElementById('mEvDel').onclick = () => { state.events = state.events.filter((x) => x.id !== ev.id); saveState(); closeModal(); renderAll(); };
     document.getElementById('mEvSave').onclick = () => {
       const title = document.getElementById('mEvTitle').value.trim(); if (!title) return toast('Enter an event title.', 'warn');
-      const obj = { id: isEdit ? ev.id : uid('ev'), title, date: document.getElementById('mEvDate').value, startTime: document.getElementById('mEvStart').value, endTime: document.getElementById('mEvEnd').value, calendarId: document.getElementById('mEvCal').value, recurrence: document.getElementById('mEvRec').value, projectId: document.getElementById('mEvProj').value, constantReminder: document.getElementById('mEvConst').checked, notes: document.getElementById('mEvNotes').value, reminderMin: 15, linkToStatusCard: ev ? !!ev.linkToStatusCard : false };
+      const rec = recSel.value;
+      const obj = {
+        id: isEdit ? ev.id : uid('ev'),
+        title,
+        date: document.getElementById('mEvDate').value,
+        startTime: document.getElementById('mEvStart').value,
+        endTime: document.getElementById('mEvEnd').value,
+        calendarId: document.getElementById('mEvCal').value,
+        recurrence: rec,
+        recurrenceDays: rec === 'weekly' ? Array.from(selectedDays).sort((a, b) => a - b) : undefined,
+        projectId: document.getElementById('mEvProj').value,
+        constantReminder: document.getElementById('mEvConst').checked,
+        notes: document.getElementById('mEvNotes').value,
+        reminderMin: 15,
+        linkToStatusCard: ev ? !!ev.linkToStatusCard : false
+      };
       if (isEdit) state.events = state.events.map((x) => x.id === ev.id ? obj : x); else state.events.push(obj);
       saveState(); closeModal(); renderAll(); toast(isEdit ? 'Updated event.' : 'Event created.');
     };
@@ -1393,7 +1801,12 @@
         <div class="field"><label>Color</label><input class="input" type="color" id="mShCol" value="${tpl ? tpl.color : '#06b6d4'}" style="height:38px;padding:3px"></div>
       </div>`, `${isEdit ? `<button class="btn btn-sm btn-danger" id="mShDel" style="margin-right:auto">Delete</button>` : ''}<button class="btn btn-sm btn-ghost" id="mCancel">Cancel</button><button class="btn btn-sm btn-primary" id="mShSave">Save</button>`);
     document.getElementById('mCancel').onclick = closeModal;
-    if (isEdit) document.getElementById('mShDel').onclick = () => { state.shiftTemplates = state.shiftTemplates.filter((x) => x.id !== tpl.id); saveState(); closeModal(); renderAll(); };
+    if (isEdit) document.getElementById('mShDel').onclick = () => {
+      state.shiftTemplates = state.shiftTemplates.filter((x) => x.id !== tpl.id);
+      Object.keys(state.shifts).forEach((iso) => { if (state.shifts[iso] === tpl.id) delete state.shifts[iso]; });
+      if (ui.shiftBrush === tpl.id) ui.shiftBrush = (state.shiftTemplates[0] && state.shiftTemplates[0].id) || 'erase';
+      saveState(); closeModal(); renderAll();
+    };
     document.getElementById('mShSave').onclick = () => {
       const obj = { id: isEdit ? tpl.id : uid('sh'), code: (document.getElementById('mShCode').value.trim() || 'SH').toUpperCase(), name: document.getElementById('mShName').value.trim() || 'Shift', start: document.getElementById('mShStart').value, end: document.getElementById('mShEnd').value, breakMin: Number(document.getElementById('mShBreak').value) || 0, rate: Number(document.getElementById('mShRate').value) || 15, mult: Number(document.getElementById('mShMult').value) || 1, color: document.getElementById('mShCol').value };
       if (isEdit) state.shiftTemplates = state.shiftTemplates.map((x) => x.id === tpl.id ? obj : x); else state.shiftTemplates.push(obj);
@@ -1473,8 +1886,15 @@
       if (isoM) { date = isoM[1]; clean = clean.replace(isoM[0], ''); }
       else {
         const dows = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
-        const dowM = clean.match(/\b(next\s+)?(sun|mon|tue|wed|thu|fri|sat)(day|sday|nesday|rsday|rday)?\b/i);
-        if (dowM) { let diff = (dows.indexOf(dowM[2].toLowerCase()) - new Date().getDay() + 7) % 7; if (diff === 0) diff = 7; date = addDaysISO(todayStr(), diff); clean = clean.replace(dowM[0], ''); }
+        const dowM = clean.match(/\b(next\s+)?(sun(?:day)?|mon(?:day)?|tue(?:s|sday)?|wed(?:nesday)?|thu(?:r|rs|rsday)?|fri(?:day)?|sat(?:urday)?)\b/i);
+        if (dowM) {
+          const idx = dows.indexOf(dowM[2].slice(0, 3).toLowerCase());
+          let diff = (idx - parseISO(todayStr()).getDay() + 7) % 7;
+          if (diff === 0 && dowM[1]) diff = 7;
+          else if (diff === 0) diff = 7;
+          date = addDaysISO(todayStr(), diff);
+          clean = clean.replace(dowM[0], '');
+        }
       }
     }
 
@@ -1483,7 +1903,7 @@
     if (tmM && (tmM[2] || tmM[3] || /\bat\b/i.test(tmM[0]))) {
       let h = Number(tmM[1]); const m = Number(tmM[2] || 0), ap = (tmM[3] || '').toLowerCase();
       if (ap === 'pm' && h < 12) h += 12; if (ap === 'am' && h === 12) h = 0;
-      if (h >= 0 && h <= 23) { startTime = `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`; clean = clean.replace(tmM[0], ''); }
+      if (h >= 0 && h <= 23 && m >= 0 && m <= 59) { startTime = `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`; clean = clean.replace(tmM[0], ''); }
     }
 
     let priority = 'p2';
@@ -1493,14 +1913,27 @@
     else if (/\bweekdays\b/i.test(clean)) { recurrence = 'weekdays'; clean = clean.replace(/\bweekdays\b/i, ''); }
     else if (/\bevery\s+(week|sunday|monday|tuesday|wednesday|thursday|friday|saturday)\b/i.test(clean)) { recurrence = 'weekly'; clean = clean.replace(/\bevery\s+(week|sunday|monday|tuesday|wednesday|thursday|friday|saturday)\b/i, ''); }
     if (kind === 'event' && !startTime && !/meeting|shoot|call|check-in/i.test(lower)) kind = 'task';
-    let shiftCode = ''; if (kind === 'shift') { const cm = clean.match(/\b(AM|DY|PM|NT|OC)\b/i); shiftCode = cm ? cm[1].toUpperCase() : 'DY'; }
+    let shiftCode = '';
+    if (kind === 'shift') {
+      const codes = state.shiftTemplates.map((t) => t.code.toUpperCase()).sort((a, b) => b.length - a.length);
+      const escCode = (c) => c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const codeRe = codes.length ? new RegExp(`\\b(${codes.map(escCode).join('|')})\\b`, 'i') : null;
+      const cm = codeRe ? clean.match(codeRe) : null;
+      if (cm) shiftCode = cm[1].toUpperCase();
+      else if (/\bmorning\b/i.test(clean)) shiftCode = 'AM';
+      else if (/\bevening\b/i.test(clean)) shiftCode = 'PM';
+      else if (/\bnight\b/i.test(clean)) shiftCode = 'NT';
+      else if (/\bon[-\s]?call\b/i.test(clean)) shiftCode = 'OC';
+      else shiftCode = codes[0] || 'DY';
+    }
 
     applyQuickAddResult({ kind, title: clean.replace(/\s+/g, ' ').trim() || text, date, startTime: startTime || '18:00', durationMin: 60, priority, quadrant: priority === 'p1' ? 'q1' : 'q2', recurrence, shiftCode });
   }
 
   function applyQuickAddResult(res) {
     if (res.kind === 'shift') {
-      const tpl = state.shiftTemplates.find((x) => x.code.toUpperCase() === (res.shiftCode || 'DY').toUpperCase()) || state.shiftTemplates[1];
+      const tpl = state.shiftTemplates.find((x) => x.code.toUpperCase() === (res.shiftCode || 'DY').toUpperCase()) || state.shiftTemplates[1] || state.shiftTemplates[0];
+      if (!tpl) return toast('No shift templates defined.', 'warn');
       const prev = state.shifts[res.date]; state.shifts[res.date] = tpl.id;
       ui.lastAiUndo = () => { if (prev) state.shifts[res.date] = prev; else delete state.shifts[res.date]; };
       toast(`Assigned ${tpl.name} (${tpl.code}) on ${res.date}`);
@@ -1528,50 +1961,177 @@
 
   function runSmartPlan() {
     const today = todayStr();
-    const candidates = state.tasks.filter((t) => (t.status === 'todo' || t.status === 'in-progress') && !t.scheduledDate).sort((a, b) => (a.priority || 'p3').localeCompare(b.priority || 'p3')).slice(0, 4);
+    const candidates = state.tasks
+      .filter((t) => (t.status === 'todo' || t.status === 'in-progress') && !t.scheduledDate)
+      .sort((a, b) => (a.priority || 'p3').localeCompare(b.priority || 'p3'))
+      .slice(0, 4);
     if (!candidates.length) return toast('No unscheduled open tasks to Smart Plan!');
-    candidates.forEach((t) => { const slot = findFreeSlot(today, t.durationMin || 45); t.scheduledDate = today; t.scheduledStart = slot.startTime; });
-    saveState(); ui.view = 'calendar'; ui.calSub = 'day'; ui.calAnchor = today;
-    toast(`Smart Plan slotted ${candidates.length} priority tasks around today's Work Shift!`); renderAll();
+    let slotted = 0, skipped = 0;
+    candidates.forEach((t) => {
+      const slot = findFreeSlot(today, t.durationMin || 45);
+      if (slot.foundFree) {
+        t.scheduledDate = today;
+        t.scheduledStart = slot.startTime;
+        slotted++;
+      } else {
+        skipped++;
+      }
+    });
+    saveState();
+    ui.view = 'calendar'; ui.calSub = 'day'; ui.calAnchor = today;
+    if (slotted && !skipped) toast(`Smart Plan slotted ${slotted} priority task${slotted === 1 ? '' : 's'} around today's Work Shift!`);
+    else if (slotted && skipped) toast(`Slotted ${slotted} task${slotted === 1 ? '' : 's'}; ${skipped} left unscheduled (no more shift-free gaps today).`, 'warn');
+    else toast('No shift-free time gaps left today to slot tasks.', 'warn');
+    renderAll();
   }
 
   // ==================== COMMAND PALETTE & PERSISTENT REMINDERS ====================
-  function openCommandPalette() { document.getElementById('cmdOverlay').classList.remove('hidden'); const inp = document.getElementById('cmdSearchInput'); inp.value = ''; renderCmdResults(''); setTimeout(() => inp.focus(), 30); }
-  function closeCommandPalette() { document.getElementById('cmdOverlay').classList.add('hidden'); }
+  function fuzzyScore(query, text) {
+    if (!query) return 1;
+    const t = String(text || '').toLowerCase();
+    const tokens = query.toLowerCase().split(/\s+/).filter(Boolean);
+    let score = 0;
+    for (const tok of tokens) {
+      const idx = t.indexOf(tok);
+      if (idx !== -1) {
+        score += (idx === 0 ? 12 : 6) + tok.length;
+        continue;
+      }
+      // Subsequence fuzzy fallback
+      let ti = 0, matched = 0, first = -1, last = -1;
+      for (let i = 0; i < t.length && ti < tok.length; i++) {
+        if (t[i] === tok[ti]) {
+          if (first === -1) first = i;
+          last = i;
+          ti++;
+          matched++;
+        }
+      }
+      if (matched < tok.length) return 0;
+      score += Math.max(1, 4 - (last - first - tok.length) * 0.1);
+    }
+    return score;
+  }
+
+  function openCommandPalette() {
+    ui.lastFocusedEl = document.activeElement;
+    document.getElementById('cmdOverlay').classList.remove('hidden');
+    const inp = document.getElementById('cmdSearchInput');
+    inp.value = '';
+    ui.cmdIndex = 0;
+    renderCmdResults('');
+    setTimeout(() => inp.focus(), 30);
+  }
+  function closeCommandPalette() {
+    const ov = document.getElementById('cmdOverlay');
+    if (ov.classList.contains('hidden')) return;
+    ov.classList.add('hidden');
+    if (ui.lastFocusedEl && typeof ui.lastFocusedEl.focus === 'function') {
+      try { ui.lastFocusedEl.focus(); } catch (e) {}
+    }
+  }
 
   function renderCmdResults(q) {
-    const query = q.trim().toLowerCase(), list = [];
+    const query = q.trim(), list = [];
     NAV_ITEMS.forEach((n) => list.push({ label: `Go to ${n.label}`, meta: 'View', run: () => setView(n.id) }));
     list.push({ label: 'New Calendar Event', meta: 'Action', run: () => openEventModal() });
     list.push({ label: 'New Task', meta: 'Action', run: () => openTaskModal() });
     list.push({ label: 'Plan Your Day (Daily Review)', meta: 'Action', run: openDailyReviewModal });
     list.push({ label: 'Smart Plan Today Around Shifts', meta: 'Action', run: runSmartPlan });
     list.push({ label: 'Open STATUS_CARD.md', meta: 'Film Plan', run: () => { ui.roadmapSub = 'status'; setView('roadmap'); } });
+    list.push({ label: 'Open Weekly Rhythm & Guardrails', meta: 'Film Plan', run: () => { ui.roadmapSub = 'rhythm'; setView('roadmap'); } });
+    list.push({ label: 'Open Continuity & Variants Blueprint', meta: 'Film Plan', run: () => { ui.roadmapSub = 'continuity'; setView('roadmap'); } });
     list.push({ label: 'Export Full Schedule (.ics)', meta: 'Sync', run: () => exportICS({ events: true, shifts: true, gates: true, freeze: true, milestones: true }) });
-    state.tasks.slice(0, 20).forEach((t) => list.push({ label: t.title, meta: `Task · ${t.priority.toUpperCase()}`, run: () => { ui.selectedTaskId = t.id; ui.tasksSub = 'list'; setView('tasks'); } }));
-    state.roadmap.phases.forEach((ph) => ph.months.forEach((m) => list.push({ label: `Month ${m.monthNum}: ${m.label}`, meta: '18-Month Plan', run: () => { ui.roadmapSub = 'phases'; setView('roadmap'); } })));
+    state.projects.forEach((p) => list.push({ label: p.name, meta: 'Project', run: () => { ui.tasksFilterProj = p.id; ui.tasksSub = 'list'; setView('tasks'); } }));
+    state.tasks.forEach((t) => list.push({ label: t.title, meta: `Task · ${t.priority.toUpperCase()}${t.status === 'wont-do' ? " · Won't Do" : ''}`, run: () => { ui.selectedTaskId = t.id; ui.tasksSub = t.status === 'wont-do' ? 'wontdo' : 'list'; setView('tasks'); } }));
+    state.roadmap.phases.forEach((ph) => {
+      list.push({ label: `◆ ${ph.gate.title} (${slideDate(ph.gate.baseDate)})`, meta: 'Hard Gate', run: () => { ui.roadmapSub = 'phases'; setView('roadmap'); } });
+      ph.months.forEach((m) => list.push({ label: `Month ${m.monthNum}: ${m.label}`, meta: '18-Month Plan', run: () => { ui.roadmapSub = 'phases'; setView('roadmap'); } }));
+    });
+    state.notes.forEach((n) => list.push({ label: n.title, meta: `Note · #${n.tag || 'note'}`, run: () => { ui.noteSearch = ''; setView('notes'); } }));
 
-    const matches = list.filter((it) => !query || (it.label + ' ' + it.meta).toLowerCase().includes(query)).slice(0, 12);
+    const matches = list
+      .map((it) => ({ item: it, score: fuzzyScore(query, `${it.label} ${it.meta}`) }))
+      .filter((x) => x.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 14)
+      .map((x) => x.item);
+    ui.cmdMatches = matches;
+    if (ui.cmdIndex >= matches.length) ui.cmdIndex = Math.max(0, matches.length - 1);
+
     const box = document.getElementById('cmdResults');
-    box.innerHTML = matches.length === 0 ? `<div class="muted" style="padding:16px;text-align:center">No matches for "${esc(q)}"</div>` : matches.map((m, idx) => `<div class="cmd-item" data-cmd-idx="${idx}"><span>${esc(m.label)}</span><span class="badge">${esc(m.meta)}</span></div>`).join('');
-    box.querySelectorAll('.cmd-item').forEach((el) => { el.onclick = () => { closeCommandPalette(); matches[Number(el.dataset.cmdIdx)].run(); }; });
+    box.innerHTML = matches.length === 0
+      ? `<div class="muted" style="padding:16px;text-align:center">No matches for "${esc(q)}"</div>`
+      : matches.map((m, idx) => `<div class="cmd-item ${idx === ui.cmdIndex ? 'active' : ''}" data-cmd-idx="${idx}"><span>${esc(m.label)}</span><span class="badge">${esc(m.meta)}</span></div>`).join('');
+    box.querySelectorAll('.cmd-item').forEach((el) => {
+      el.onclick = () => {
+        const idx = Number(el.dataset.cmdIdx);
+        closeCommandPalette();
+        if (matches[idx]) matches[idx].run();
+      };
+    });
+  }
+
+  function updateCmdActiveVisual() {
+    const box = document.getElementById('cmdResults');
+    if (!box) return;
+    box.querySelectorAll('.cmd-item').forEach((el) => {
+      const active = Number(el.dataset.cmdIdx) === ui.cmdIndex;
+      el.classList.toggle('active', active);
+      if (active) el.scrollIntoView({ block: 'nearest' });
+    });
+  }
+
+  function stopPersistentAlert() {
+    if (ui.alertChimeInterval) {
+      clearInterval(ui.alertChimeInterval);
+      ui.alertChimeInterval = null;
+    }
+    const banner = document.getElementById('persistentAlertBanner');
+    if (banner) banner.classList.add('hidden');
   }
 
   function triggerPersistentAlert(alertObj) {
+    stopPersistentAlert();
     ui.activeAlert = alertObj;
     document.getElementById('alertBannerTitle').textContent = alertObj.title;
     document.getElementById('alertBannerMeta').textContent = alertObj.meta || 'Constant Reminder';
     document.getElementById('persistentAlertBanner').classList.remove('hidden');
     audioEngine.playChime(true);
+    ui.alertChimeInterval = setInterval(() => {
+      if (!document.getElementById('persistentAlertBanner').classList.contains('hidden')) {
+        audioEngine.playChime(true);
+      } else {
+        stopPersistentAlert();
+      }
+    }, 12000);
   }
 
   function checkDueReminders() {
-    const now = new Date(), today = todayStr(), nowM = now.getHours() * 60 + now.getMinutes();
+    const nowInfo = getNowInPrimaryTz();
+    const today = nowInfo.dateISO, nowM = nowInfo.minutes;
     state.events.forEach((ev) => {
       if (!ev.constantReminder || !eventMatchesDate(ev, today)) return;
-      const key = `${ev.id}_${today}`;
+      const key = `ev_${ev.id}_${today}`;
       if (ui.triggeredAlerts[key] || (ui.snoozedUntil[key] && Date.now() < ui.snoozedUntil[key])) return;
-      if (Math.abs(nowM - timeToMin(ev.startTime)) <= 1) { ui.triggeredAlerts[key] = true; triggerPersistentAlert({ id: ev.id, key, title: ev.title, meta: `Starts at ${formatTime(ev.startTime)} · Constant Reminder` }); }
+      if (Math.abs(nowM - timeToMin(ev.startTime)) <= 1) {
+        ui.triggeredAlerts[key] = true;
+        triggerPersistentAlert({ id: ev.id, key, title: ev.title, meta: `Starts at ${formatTime(ev.startTime)} · Constant Reminder` });
+      }
+    });
+    state.tasks.forEach((t) => {
+      if (!t.constantReminder || t.status === 'done' || t.status === 'wont-do') return;
+      const key = `task_${t.id}_${today}`;
+      if (ui.triggeredAlerts[key] || (ui.snoozedUntil[key] && Date.now() < ui.snoozedUntil[key])) return;
+      if (t.scheduledDate === today && t.scheduledStart) {
+        if (Math.abs(nowM - timeToMin(t.scheduledStart)) <= 1) {
+          ui.triggeredAlerts[key] = true;
+          triggerPersistentAlert({ id: t.id, taskId: t.id, key, title: t.title, meta: `Scheduled task at ${formatTime(t.scheduledStart)} · Constant Reminder` });
+        }
+      } else if (!t.scheduledDate && t.dueDate && t.dueDate <= today) {
+        ui.triggeredAlerts[key] = true;
+        triggerPersistentAlert({ id: t.id, taskId: t.id, key, title: t.title, meta: `${t.dueDate < today ? 'Overdue' : 'Due today'} · Constant Reminder` });
+      }
     });
   }
 
@@ -1579,13 +2139,40 @@
     const grid = document.getElementById('moreSheetGrid');
     grid.innerHTML = NAV_ITEMS.map((n) => `<button class="more-tile" data-ms-view="${n.id}">${n.icon}<span>${n.label}</span></button>`).join('');
     grid.querySelectorAll('[data-ms-view]').forEach((b) => { b.onclick = () => setView(b.dataset.msView); });
+    const layersWrap = document.getElementById('moreSheetLayers');
+    if (layersWrap) {
+      layersWrap.innerHTML = state.calendars.map((c) => `
+        <div class="layer-toggle ${c.visible ? '' : 'off'}" data-ms-cal-id="${c.id}">
+          <span class="layer-dot" style="background:${c.color}"></span>
+          <span class="truncate" style="flex:1">${esc(c.name)}</span>
+        </div>`).join('');
+      layersWrap.querySelectorAll('[data-ms-cal-id]').forEach((el) => {
+        el.onclick = () => {
+          const cal = state.calendars.find((x) => x.id === el.dataset.msCalId);
+          if (cal) {
+            cal.visible = !cal.visible;
+            saveState();
+            el.classList.toggle('off', !cal.visible);
+            renderAll();
+          }
+        };
+      });
+    }
     document.getElementById('moreSheetOverlay').classList.remove('hidden');
   }
   function closeMoreSheet() { document.getElementById('moreSheetOverlay').classList.add('hidden'); }
 
   // ==================== BOOTSTRAP ====================
   function init() {
-    window.addEventListener('pointerup', () => { ui.isPaintingShifts = false; });
+    const finishShiftPaint = () => {
+      if (ui.isPaintingShifts) {
+        ui.isPaintingShifts = false;
+        saveState();
+        renderAll();
+      }
+    };
+    window.addEventListener('pointerup', finishShiftPaint);
+    window.addEventListener('pointercancel', finishShiftPaint);
     document.getElementById('btnCollapseSidebar').onclick = () => document.getElementById('sidebar').classList.toggle('collapsed');
     document.getElementById('btnOpenCmd').onclick = openCommandPalette;
     document.getElementById('btnOpenCmdTop').onclick = openCommandPalette;
@@ -1611,10 +2198,36 @@
     document.getElementById('btnCloseModal').onclick = closeModal;
     document.getElementById('modalOverlay').onclick = (e) => { if (e.target.id === 'modalOverlay') closeModal(); };
     document.getElementById('cmdOverlay').onclick = (e) => { if (e.target.id === 'cmdOverlay') closeCommandPalette(); };
-    document.getElementById('cmdSearchInput').oninput = (e) => renderCmdResults(e.target.value);
-    document.getElementById('btnSnoozeAlert').onclick = () => { if (ui.activeAlert && ui.activeAlert.key) { ui.snoozedUntil[ui.activeAlert.key] = Date.now() + 600000; delete ui.triggeredAlerts[ui.activeAlert.key]; } document.getElementById('persistentAlertBanner').classList.add('hidden'); toast('Snoozed 10 minutes.'); };
-    document.getElementById('btnCompleteAlert').onclick = () => { document.getElementById('persistentAlertBanner').classList.add('hidden'); toast('Reminder completed!'); };
-    document.getElementById('btnDismissAlert').onclick = () => { document.getElementById('persistentAlertBanner').classList.add('hidden'); };
+    const cmdInput = document.getElementById('cmdSearchInput');
+    cmdInput.oninput = (e) => { ui.cmdIndex = 0; renderCmdResults(e.target.value); };
+    cmdInput.onkeydown = (e) => {
+      const len = (ui.cmdMatches || []).length;
+      if (e.key === 'ArrowDown' && len) { e.preventDefault(); ui.cmdIndex = (ui.cmdIndex + 1) % len; updateCmdActiveVisual(); }
+      else if (e.key === 'ArrowUp' && len) { e.preventDefault(); ui.cmdIndex = (ui.cmdIndex - 1 + len) % len; updateCmdActiveVisual(); }
+      else if (e.key === 'Enter' && len) {
+        e.preventDefault();
+        const chosen = ui.cmdMatches[ui.cmdIndex];
+        closeCommandPalette();
+        if (chosen) chosen.run();
+      }
+    };
+    document.getElementById('btnSnoozeAlert').onclick = () => {
+      if (ui.activeAlert && ui.activeAlert.key) {
+        ui.snoozedUntil[ui.activeAlert.key] = Date.now() + 600000;
+        delete ui.triggeredAlerts[ui.activeAlert.key];
+      }
+      stopPersistentAlert();
+      toast('Snoozed 10 minutes.');
+    };
+    document.getElementById('btnCompleteAlert').onclick = () => {
+      if (ui.activeAlert && ui.activeAlert.taskId) {
+        const t = state.tasks.find((x) => x.id === ui.activeAlert.taskId);
+        if (t) { t.status = 'done'; saveState(); renderAll(); }
+      }
+      stopPersistentAlert();
+      toast('Reminder completed!');
+    };
+    document.getElementById('btnDismissAlert').onclick = () => { stopPersistentAlert(); };
 
     document.addEventListener('keydown', (e) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openCommandPalette(); return; }

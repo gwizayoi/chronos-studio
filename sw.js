@@ -1,4 +1,4 @@
-const CACHE_NAME = 'chronos-studio-v1.0.0';
+const CACHE_NAME = 'chronos-studio-v1.1.1';
 const CORE_ASSETS = [
   './',
   './index.html',
@@ -8,7 +8,9 @@ const CORE_ASSETS = [
   './manifest.json',
   './icons/apple-touch-icon.png',
   './icons/icon-192.png',
+  './icons/icon-192-maskable.png',
   './icons/icon-512.png',
+  './icons/icon-512-maskable.png',
   './icons/favicon.svg',
   './icons/favicon-32.png'
 ];
